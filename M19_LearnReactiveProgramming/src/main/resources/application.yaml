@@ -1,0 +1,3 @@
+spring:
+  application:
+    name: M19_LearnReactiveProgramming
