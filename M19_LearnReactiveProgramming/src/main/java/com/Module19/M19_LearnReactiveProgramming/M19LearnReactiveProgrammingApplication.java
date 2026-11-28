@@ -10,6 +10,7 @@ import reactor.core.publisher.Flux;
 import reactor.core.publisher.Mono;
 
 import java.time.Duration;
+import java.util.List;
 import java.util.function.Predicate;
 
 @SpringBootApplication
@@ -26,11 +27,242 @@ public class M19LearnReactiveProgrammingApplication implements CommandLineRunner
 //		fluxFullSubscribe();
 //		fluxLifecycleHooks();
 
-		/** Operators*/
+		/** Operators : Uncomment to run */
 //		fluxOperators();
 //		flatMapLearn();
 //		concatAndMerge();
-		zipDemoCombinedOutput();
+//		zipDemoCombinedOutput();
+//		errorHandling();
+		reactiveNumberProcessor();
+	}
+
+	private void reactiveNumberProcessor() {
+
+		Mono<List<Integer>> collectNumbersPipeline = Flux.range(1, 20)
+
+				// Filters the upstream emissions to retain only even numbers.
+				.filter(num -> num % 2 == 0)
+
+				// Transforms each emitted number by multiplying it by 10.
+				.map(num -> num * 10)
+
+				// Creates an inner Mono for each number with a non-blocking
+				// delay of 500 milliseconds.
+				//
+				// Unlike delayElements() in the main pipeline, where items
+				// are delayed sequentially, flatMap() allows multiple inner
+				// publishers to remain active concurrently.
+				//
+				// The asynchronous behaviour comes from delayElement(),
+				// not from flatMap() itself.
+				//
+				// flatMap() merges the emissions from the inner publishers
+				// without guaranteeing their original ordering.
+				.flatMap(num -> Mono.just(num).delayElement(Duration.ofMillis(500)))
+
+				// Skips the first two downstream emissions.
+				// Due to flatMap(), these are not necessarily 20 and 40.
+				.skip(2)
+
+				// Lifecycle hook invoked when the pipeline is subscribed to.
+				.doOnSubscribe((subscription) -> {
+					log.info("Subscribed to Number Stream");
+				})
+
+				// Observes each emitted number after the skip() operation.
+				.doOnNext((num) -> {
+					log.info("----Do On Next----");
+					System.out.println("Emitted Number:" + num);
+				})
+
+				// Invoked upon successful completion of the upstream sequence.
+				.doOnComplete(() -> log.info("----Stream Completed----"))
+
+				// Observes and logs upstream errors without recovering from them.
+				.doOnError((throwable -> log.error("Error occurred: {}", throwable.getMessage())))
+
+				// Collects all upstream emissions into a List and emits it
+				// only after successful upstream completion.
+				//
+				// Transforms Flux<Integer> into Mono<List<Integer>>.
+				.collectList()
+
+				// Placed after collectList() because the fallback value must
+				// match the type emitted by the publisher: List<Integer>.
+				//
+				// If an upstream error occurs, the partially collected list
+				// is discarded and the fallback list [999] is emitted,
+				// followed by successful completion.
+				.onErrorReturn(List.of(999));
+
+		// Triggers pipeline execution and consumes the final emitted List.
+		collectNumbersPipeline.subscribe(
+				collectedNumbers -> log.info("Final List: {}", collectedNumbers)
+		);
+
+
+		/*
+		 * KEY LEARNINGS:
+		 *
+		 * 1. UNDERSTANDING flatMap() AND ASYNCHRONOUS EXECUTION:
+		 *
+		 *    flatMap() does not introduce asynchronous execution or
+		 *    create additional threads by itself.
+		 *
+		 *    Example:
+		 *
+		 *    .flatMap(num -> Mono.just(num))
+		 *
+		 *    With a synchronous upstream publisher, the above operation
+		 *    executes synchronously on the calling thread.
+		 *
+		 *    However:
+		 *
+		 *    .flatMap(num -> Mono.just(num)
+		 *                       .delayElement(Duration.ofMillis(500)))
+		 *
+		 *    Each inner publisher schedules its emission after 500ms
+		 *    using Reactor's parallel scheduler by default.
+		 *
+		 *    Since the delay is non-blocking, flatMap() can subscribe
+		 *    to subsequent inner publishers without waiting for the
+		 *    previous inner publisher to complete.
+		 *
+		 *    Therefore, multiple inner publishers can remain active
+		 *    concurrently, and their emissions are merged downstream.
+		 *
+		 *
+		 * 2. delayElements() VS flatMap() WITH delayElement():
+		 *
+		 *    .delayElements(Duration.ofMillis(500))
+		 *
+		 *    - Introduces a sequential, non-blocking delay between emissions.
+		 *    - Preserves the original ordering of items.
+		 *    - Approximate execution time for 10 items: 5000ms.
+		 *
+		 *    .flatMap(num -> Mono.just(num)
+		 *                       .delayElement(Duration.ofMillis(500)))
+		 *
+		 *    - Introduces an independent delay for each inner publisher.
+		 *    - Allows multiple delays to overlap concurrently.
+		 *    - Does not guarantee the original ordering of items.
+		 *    - Approximate execution time for 10 items: 500ms.
+		 *
+		 *    These timings assume sufficient concurrency and exclude
+		 *    scheduling and processing overhead.
+		 *
+		 *    Both approaches are non-blocking.
+		 *    Sequential execution does not necessarily mean blocking execution.
+		 *
+		 *
+		 * 3. ORDERING AND skip():
+		 *
+		 *    skip(2) ignores the first two items emitted by its
+		 *    immediate upstream publisher.
+		 *
+		 *    Since flatMap() does not guarantee ordering, the skipped
+		 *    numbers are not necessarily 20 and 40.
+		 *
+		 *    flatMap()           : Concurrent, ordering not guaranteed.
+		 *    concatMap()         : Sequential, ordering preserved.
+		 *    flatMapSequential() : Concurrent, ordering preserved.
+		 *
+		 *    flatMapSequential() can be used when concurrent inner
+		 *    execution and original emission ordering are both required.
+		 *
+		 *
+		 * 4. UNDERSTANDING collectList():
+		 *
+		 *    Method signature:
+		 *
+		 *    public final Mono<List<T>> collectList()
+		 *
+		 *    collectList() accumulates all upstream emissions into a List.
+		 *
+		 *    Flux<Integer> -> Mono<List<Integer>>
+		 *
+		 *    Unlike Java Stream's collect(), collectList() does not
+		 *    trigger pipeline execution. It returns another publisher
+		 *    that requires subscription.
+		 *
+		 *    The resulting Mono emits:
+		 *
+		 *    - A populated List if upstream emits items and completes.
+		 *    - An empty List if upstream completes without emitting items.
+		 *    - An onError() signal if upstream encounters an error.
+		 *
+		 *    In case of an error, the partially accumulated list
+		 *    is discarded rather than emitted.
+		 *
+		 *    collectList() stores all received items in memory.
+		 *    Therefore, it should be used carefully with large or
+		 *    infinite publishers.
+		 *
+		 *
+		 * 5. PLACEMENT OF onErrorReturn():
+		 *
+		 *    Before collectList():
+		 *
+		 *    Publisher type : Flux<Integer>
+		 *    Valid fallback : .onErrorReturn(999)
+		 *
+		 *    After collectList():
+		 *
+		 *    Publisher type : Mono<List<Integer>>
+		 *    Valid fallback : .onErrorReturn(List.of(999))
+		 *
+		 *    Placement also changes the recovery behaviour.
+		 *
+		 *    Suppose the pipeline emits 60 and 80 before failing.
+		 *
+		 *    .onErrorReturn(999)
+		 *    .collectList()
+		 *
+		 *    Final List: [60, 80, 999]
+		 *
+		 *    .collectList()
+		 *    .onErrorReturn(List.of(999))
+		 *
+		 *    Final List: [999]
+		 *
+		 *    In the second case, the partially collected list is
+		 *    discarded and replaced entirely by the fallback list.
+		 *
+		 *
+		 * 6. LIFECYCLE HOOKS AND OPERATOR PLACEMENT:
+		 *
+		 *    doOnSubscribe() : Observes subscription.
+		 *    doOnNext()      : Observes each upstream emission.
+		 *    doOnComplete()  : Observes successful upstream completion.
+		 *    doOnError()     : Observes upstream errors without recovery.
+		 *
+		 *    Lifecycle hooks observe signals at their respective
+		 *    positions within the pipeline.
+		 *
+		 *    Since doOnNext() is placed after skip(2), it observes
+		 *    only the remaining eight numbers.
+		 *
+		 *    Since doOnError() is placed before onErrorReturn(),
+		 *    it observes the original upstream error before recovery.
+		 *
+		 *    Similarly, doOnComplete() before collectList() does not
+		 *    execute if the upstream sequence fails, even if a
+		 *    downstream onErrorReturn() successfully recovers.
+		 *
+		 *
+		 * 7. LAZY EXECUTION:
+		 *
+		 *    The entire pipeline is assembled when collectNumbersPipeline
+		 *    is initialized.
+		 *
+		 *    Processing begins only when subscribe() is invoked.
+		 *
+		 *    Since delayElement() introduces asynchronous execution,
+		 *    subscribe() can return before the pipeline completes.
+		 *
+		 *    The subscriber receives the final List only after
+		 *    successful collection or error recovery.
+		 */
 	}
 
 	private void zipDemoCombinedOutput() {
@@ -880,4 +1112,374 @@ public class M19LearnReactiveProgrammingApplication implements CommandLineRunner
 		 *    making it difficult to observe them independently.
 		 */
 	}
+
+	private void errorHandling() {
+
+		Flux<String> names = Flux.just("Alice", "Bob", "Charlie", "Yash", "Shubh");
+
+		log.info("-------- On Error Return --------");
+
+		// onErrorReturn() intercepts the upstream onError() signal
+		// and emits a static fallback value.
+		//
+		// The original upstream sequence terminates upon error.
+		// The downstream sequence emits the fallback value and completes.
+		names.map((name) -> {
+					if (name.equals("Bob"))
+						throw new RuntimeException("Bob throws error");
+					return name;
+				})
+				.onErrorReturn("Default Value")
+				.subscribe(
+						name -> log.info("Name is: {}", name)
+				);
+
+
+		log.info("-------- On Error Resume --------");
+
+		// onErrorResume() accepts a Function that receives a Throwable
+		// and returns a fallback Publisher.
+		//
+		// The original upstream sequence terminates upon error,
+		// and Reactor internally subscribes to the fallback publisher.
+		//
+		// If the fallback publisher also encounters an error,
+		// that error is propagated downstream.
+		names.map((name) -> {
+					if (name.equals("Bob"))
+						throw new RuntimeException("Bob throws error");
+					return name;
+				})
+				.onErrorResume((throwable) -> {
+							log.error("Error: {}", throwable.getMessage());
+							return Flux.just("Cuty", "Krishna", "Sagar");
+						}
+				)
+				.subscribe(
+						name -> log.info("Name is: {}", name)
+
+//                  Error consumer to handle any unrecovered error.
+//                  , throwable -> log.error("Error: {}", throwable.getMessage())
+				);
+
+
+		log.info("-------- On Error Map --------");
+
+		// onErrorMap() transforms an existing exception into another exception.
+		// It accepts a Function that receives and returns a Throwable.
+		//
+		// Internally, onErrorMap() uses onErrorResume() with Mono.error()
+		// as the fallback publisher.
+		//
+		// Instead of recovering from the error, the fallback publisher
+		// propagates the transformed exception through an onError() signal.
+		names.map((name) -> {
+					if (name.equals("Bob"))
+						throw new RuntimeException("Bob throws error");
+					return name;
+				})
+				.onErrorMap((throwable) -> {
+
+					// Returning an exception object, not throwing it.
+					// Returning a checked exception does not require
+					// a try-catch block or a throws declaration.
+					return new NameException("Name:" + throwable.getMessage());
+				})
+				.subscribe(
+						name -> log.info("Name is: {}", name),
+
+						// Handles the transformed exception received
+						// through the terminal onError() signal.
+						throwable -> log.error("Error: {}", throwable.getMessage())
+				);
+
+
+		/*
+		 * KEY LEARNINGS:
+		 *
+		 * 1. ERROR SIGNAL IN REACTIVE STREAMS:
+		 *
+		 *    Both onError() and onComplete() are terminal signals.
+		 *
+		 *    Once an upstream sequence encounters a terminal error,
+		 *    it cannot continue emitting the remaining items within
+		 *    that subscription.
+		 *
+		 *    Error recovery operators replace the failed upstream
+		 *    sequence rather than resume it from the point of failure.
+		 *
+		 *
+		 * 2. onErrorReturn():
+		 *
+		 *    Provides a static fallback value upon encountering an error.
+		 *
+		 *    It does not replace only the failed item and continue
+		 *    processing the remaining items.
+		 *
+		 *    Upstream termination   : onError()
+		 *    Downstream termination : onComplete()
+		 *
+		 *    Original sequence : Alice, Bob, Charlie, Yash, Shubh
+		 *    Final emissions   : Alice, Default Value
+		 *
+		 *
+		 * 3. onErrorResume():
+		 *
+		 *    Switches to a fallback publisher upon encountering an error.
+		 *
+		 *    The fallback publisher can emit zero, one or multiple items.
+		 *    It can be a Mono or a Flux.
+		 *
+		 *    Original sequence : Alice, Bob, Charlie, Yash, Shubh
+		 *    Final emissions   : Alice, Cuty, Krishna, Sagar
+		 *
+		 *    If the fallback publisher completes successfully,
+		 *    an onComplete() signal is propagated downstream.
+		 *
+		 *    If the fallback publisher encounters an error,
+		 *    an onError() signal is propagated downstream.
+		 *
+		 *    The same onErrorResume() operator does not recursively
+		 *    handle errors occurring within its own fallback publisher.
+		 *
+		 *    Additional downstream error-handling operators can
+		 *    be used to recover from fallback failures.
+		 *
+		 *    Example:
+		 *
+		 *    .onErrorResume(throwable -> fallbackPublisher)
+		 *    .onErrorReturn("Default Value")
+		 *
+		 *
+		 * 4. UNDERSTANDING THE FUNCTION INTERFACE:
+		 *
+		 *    Java's Function interface is defined as:
+		 *
+		 *    public interface Function<T, R> {
+		 *        R apply(T t);
+		 *    }
+		 *
+		 *    T : Input type.
+		 *    R : Return type.
+		 *
+		 *    It accepts an input of type T and returns an output of type R.
+		 *
+		 *
+		 * 5. INTERNAL IMPLEMENTATION OF onErrorResume():
+		 *
+		 *    public final Flux<T> onErrorResume(
+		 *        Function<? super Throwable,
+		 *                 ? extends Publisher<? extends T>> fallback) {
+		 *
+		 *        return onAssembly(new FluxOnErrorResume(this, fallback));
+		 *    }
+		 *
+		 *    ? super Throwable:
+		 *    The function must be capable of accepting a Throwable.
+		 *    Its input type can be Throwable or a parent type like Object.
+		 *
+		 *    ? extends Publisher<? extends T>:
+		 *    The function must return a Publisher whose emitted items
+		 *    are of type T or a subtype of T.
+		 *
+		 *    Simplified representation:
+		 *
+		 *    Function<Throwable, Publisher<T>>
+		 *
+		 *    this:
+		 *    Refers to the upstream publisher on which the operator is called.
+		 *
+		 *    FluxOnErrorResume:
+		 *    An operator-specific publisher containing the upstream
+		 *    publisher and the fallback function.
+		 *
+		 *    onAssembly():
+		 *    An internal Reactor method supporting assembly-time hooks,
+		 *    instrumentation and debugging.
+		 *
+		 *    It does not trigger subscription or execute the fallback.
+		 *
+		 *    Upon receiving an error signal, Reactor internally performs
+		 *    the equivalent of:
+		 *
+		 *    Publisher<? extends T> fallbackPublisher =
+		 *            fallback.apply(throwable);
+		 *
+		 *    Reactor then subscribes to the fallback publisher.
+		 *
+		 *
+		 * 6. INTERNAL IMPLEMENTATION OF onErrorMap():
+		 *
+		 *    public final Flux<T> onErrorMap(
+		 *        Function<? super Throwable,
+		 *                 ? extends Throwable> mapper) {
+		 *
+		 *        return onErrorResume(e -> Mono.error(mapper.apply(e)));
+		 *    }
+		 *
+		 *    Interestingly, onErrorMap() internally uses onErrorResume().
+		 *
+		 *    However, instead of returning a fallback publisher that
+		 *    emits data, it returns a publisher that signals an error.
+		 *
+		 *    Execution flow:
+		 *
+		 *    a. Bob causes a RuntimeException inside map().
+		 *
+		 *    b. The original upstream sequence terminates with onError().
+		 *
+		 *    c. mapper.apply(e) transforms the original RuntimeException
+		 *       into a NameException object.
+		 *
+		 *    d. Mono.error() creates an error-producing fallback publisher.
+		 *
+		 *    e. onErrorResume() internally subscribes to that publisher.
+		 *
+		 *    f. The fallback publisher signals onError(NameException)
+		 *       downstream.
+		 *
+		 *    Therefore, onErrorMap() transforms an exception but
+		 *    does not recover from it.
+		 *
+		 *    Comparison of fallback publishers:
+		 *
+		 *    Flux.just(...) : onNext() signal(s), followed by onComplete().
+		 *    Mono.empty()   : onComplete() without any onNext() signal.
+		 *    Mono.error()   : onError() without any onNext() signal.
+		 *
+		 *    The transformed exception can still be recovered from
+		 *    using another downstream error-handling operator.
+		 *
+		 *    Example:
+		 *
+		 *    .onErrorMap(e -> new NameException(e.getMessage()))
+		 *    .onErrorReturn("Default Value")
+		 *
+		 *
+		 * 7. RETURNING VS THROWING AN EXCEPTION:
+		 *
+		 *    return new NameException("Error");
+		 *
+		 *    Creates and returns an exception object.
+		 *
+		 *    throw new NameException("Error");
+		 *
+		 *    Throws an exception onto the current execution stack.
+		 *
+		 *    NameException extends Exception and is a checked exception.
+		 *
+		 *    Function.apply() does not declare throws Exception.
+		 *    Therefore, throwing a checked exception directly inside
+		 *    the Function would result in a compilation error.
+		 *
+		 *    However, returning a checked exception object is valid
+		 *    and does not require try-catch or a throws declaration.
+		 *
+		 *    Java captures the stack trace when an exception object
+		 *    is constructed by default.
+		 *
+		 *    This is why the stack trace points to the following line,
+		 *    even though the exception is returned rather than thrown:
+		 *
+		 *    return new NameException("Name:" + throwable.getMessage());
+		 *
+		 *
+		 * 8. DEFAULT ERROR HANDLING AND onErrorDropped:
+		 *
+		 *    If the transformed exception reaches the final subscriber
+		 *    and no error consumer has been provided, Reactor reports:
+		 *
+		 *    Operator called default onErrorDropped
+		 *
+		 *    reactor.core.Exceptions$ErrorCallbackNotImplemented
+		 *
+		 *    ErrorCallbackNotImplemented wraps the exception received
+		 *    by a subscriber without an implemented error consumer.
+		 *
+		 *    To handle this terminal error, provide an error consumer:
+		 *
+		 *    .subscribe(
+		 *        name -> log.info("Name is: {}", name),
+		 *        throwable -> log.error("Error: {}", throwable.getMessage())
+		 *    );
+		 *
+		 *    Providing an error consumer handles the terminal error,
+		 *    but does not recover or restart the terminated sequence.
+		 *
+		 *
+		 * 9. WHY TRADITIONAL TRY-CATCH IS NOT SUFFICIENT:
+		 *
+		 *    Traditional exception handling is stack-based.
+		 *    Reactive exception handling is signal-based.
+		 *
+		 *    Reactive pipelines are lazy in nature.
+		 *    During pipeline assembly, callbacks inside operators
+		 *    such as map() are not executed.
+		 *
+		 *    Therefore, wrapping pipeline assembly inside a try-catch
+		 *    block cannot catch errors occurring during later execution.
+		 *
+		 *    Even if subscribe() is placed inside the try-catch block,
+		 *    Reactor generally converts exceptions thrown by operators
+		 *    into onError() signals instead of throwing them back
+		 *    to the calling method.
+		 *
+		 *    Furthermore, asynchronous operations may execute on a
+		 *    different thread after the calling method has returned.
+		 *
+		 *    A traditional try-catch block cannot catch exceptions
+		 *    occurring on another thread's execution stack.
+		 *
+		 *    However, try-catch is still useful for imperative operations
+		 *    inside operator callbacks or exceptions thrown directly
+		 *    during pipeline assembly.
+		 *
+		 *
+		 * 10. ERROR OBSERVATION VS TRANSFORMATION VS RECOVERY:
+		 *
+		 *    doOnError()       : Observes an error without recovering.
+		 *
+		 *    onErrorReturn()   : Recovers using a static fallback value.
+		 *
+		 *    onErrorResume()   : Recovers using a fallback publisher,
+		 *                        provided that publisher succeeds.
+		 *
+		 *    onErrorMap()      : Transforms an exception into another.
+		 *
+		 *    onErrorComplete() : Replaces onError() with onComplete().
+		 *
+		 *    Error Consumer    : Handles the terminal error received
+		 *                        by the final subscriber.
+		 *
+		 *
+		 * 11. LAZY EXECUTION AND OPERATOR PLACEMENT:
+		 *
+		 *    Error-handling operators return a new Flux during assembly.
+		 *
+		 *    Their fallback and exception transformation functions
+		 *    execute only when an upstream error signal is received.
+		 *
+		 *    Error-handling operators handle errors propagated from
+		 *    upstream operators, not downstream operators.
+		 *
+		 *    Neither error handling nor recovery automatically
+		 *    introduces asynchronous execution or multithreading.
+		 *
+		 *
+		 * 12. REUSABILITY OF THE ORIGINAL PUBLISHER:
+		 *
+		 *    Although an individual subscription terminates upon error,
+		 *    the original Flux.just() publisher remains reusable.
+		 *
+		 *    Each subscription maintains its own state and demand.
+		 *    Therefore, all three examples independently start from Alice.
+		 */
+	}
+
+	class NameException extends Exception{
+		NameException(String message){
+			super(message);
+		}
+	}
+
 }
