@@ -100,4 +100,8 @@ public class BookService {
                 .map(BookDTO::fromBook)
                 .doOnSuccess((bookDTO -> log.info("Created Book with id: {}", bookDTO.getId())));
     }
+
+    public Flux<BookDTO> getAllBooksBetweenPriceRange(Long min, Long max) {
+        return bookRepository.findBooksInPriceRange(min,max).map(BookDTO::fromBook);
+    }
 }

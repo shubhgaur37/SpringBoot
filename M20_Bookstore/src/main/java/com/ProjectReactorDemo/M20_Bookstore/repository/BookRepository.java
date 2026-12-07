@@ -24,5 +24,7 @@ public interface BookRepository extends ReactiveCrudRepository<Book,Long> {
     @Query("SELECT * FROM \"Books\" WHERE author = $1") // Native PostgreSQL query; $1 binds the first method parameter safely
     Flux<Book> findAllByAuthor(String author);
 
+    @Query("SELECT * FROM \"Books\" WHERE price BETWEEN $1 AND $2")
+    Flux<Book> findBooksInPriceRange(Long min, Long max);
 
 }
