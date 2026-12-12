@@ -1,210 +1,105 @@
-# Bookstore — Reactive composition, WebClient and distributed systems
+# M20 Bookstore — Learn service communication and reactive error handling
 
-A progressive reference built around the existing Bookstore implementation. For detailed functional routing, explicit validation, composite keys and junction-table SQL, see the companion AuthorService `learnings/README.md`. This guide focuses on annotated WebFlux, reactive persistence, HTTP clients and cross-service workflows. Examples marked illustrative are not changes to the application.
+Part 2 of the M20 learning guide. Read the AuthorService guide first if publisher construction, `map`, `flatMap`, `defer` or functional routing are unfamiliar. Here we build on them by following a book creation request across two services. Open the corresponding source file as you work through each step.
 
-## Contents
+**Reading path:** [1. Annotated APIs](#1-start-with-the-book-api) → [2. Persistence](#2-saving-a-book-with-r2dbc) → [3. WebClient](#3-calling-another-service-with-webclient) → [4. Error handling](#4-understanding-reactive-error-handling) → [5. HTTP errors](#5-mapping-http-errors) → [6. Timeouts and retries](#6-what-if-authorservice-is-slow-or-unavailable) → [7. Composition](#7-putting-it-all-together-create-a-book) → [8. Transactions](#8-what-happens-if-linking-fails) → [Revision](#revision-checkpoint).
 
-1. [Reactive fundamentals and composition](#1-reactive-fundamentals-and-composition)
-2. [Annotated WebFlux and validation](#2-annotated-webflux-and-validation)
-3. [R2DBC mapping, schema and auditing](#3-r2dbc-mapping-schema-and-auditing)
-4. [WebClient and the HTTP lifecycle](#4-webclient-and-the-http-lifecycle)
-5. [Reactive error handling](#5-reactive-error-handling)
-6. [HTTP error mapping and global handlers](#6-http-error-mapping-and-global-handlers)
-7. [Timeouts and retries](#7-timeouts-and-retries)
-8. [Creating a book across two services](#8-creating-a-book-across-two-services)
-9. [Transactions, concurrency and consistency](#9-transactions-concurrency-and-consistency)
-10. [Review findings — not implemented](#10-review-findings--not-implemented)
-11. [Official references](#11-official-references)
+## 1. Start with the book API
 
-## 1. Reactive fundamentals and composition
-
-Reactor publishers describe work and the signals produced by that work. `Mono<T>` emits zero or one value; `Flux<T>` emits zero or more; `Mono<Void>` emits no value but can complete or fail. `onNext` carries a non-null value, `onComplete` means successful termination, and `onError` means failed termination. A subscriber requests demand (backpressure) and may cancel. Operators may adjust demand and buffer data. Non-blocking does not imply a separate thread for every operator.
-
-```mermaid
-flowchart LR
-    A[Assemble publisher chain] --> B[Return publisher to WebFlux]
-    B --> C[WebFlux subscribes]
-    C --> D[Cold R2DBC or HTTP source executes]
-    D --> E[Values / completion / error]
-    E --> F[Operators and response writer]
-```
-
-Java arguments and ordinary method calls execute at assembly time; many I/O publishers are cold, meaning each subscription initiates the described I/O. Operators run as signals arrive. No explicit `subscribe()` or `block()` is needed in service methods. Spring handles the endpoint subscription; operators such as `flatMap`, `switchIfEmpty` and `then` manage their inner publishers. Manual detached subscriptions can break error propagation and transaction context. Blocking code on an event-loop thread is still blocking, even when wrapped in a Mono.
+**Open:** `controller/BookController.java`.
 
 ```java
-return bookRepository.findById(id)
-        .switchIfEmpty(Mono.error(
-                new ResourceNotFoundException("Book", id.toString())))
-        .map(BookDTO::fromBook);
+@PostMapping
+Mono<ResponseEntity<BookDTO>> createBook(@RequestBody @Valid BookDTO bookRequest) {
+    return bookService.createBook(bookRequest)
+            .map(bookDTO -> ResponseEntity.status(HttpStatus.CREATED).body(bookDTO));
+}
 ```
 
-`findById` returns `Mono<Book>`. Missing row means empty completion; `switchIfEmpty` subscribes to the fallback `Mono.error`, turning absence into failure. A real database failure bypasses this fallback. `map` converts the emitted entity to `BookDTO` but is skipped on error. The exception is constructed when this expression is assembled, not necessarily when it is needed. `Mono.error(() -> ...)` can defer its creation.
+Unlike AuthorService, this service uses the annotated WebFlux programming model. Spring discovers the route from annotations, decodes the JSON body and validates it before invoking this controller method. `bookService.createBook` returns a `Mono<BookDTO>`; `map` converts the emitted DTO into a `ResponseEntity<BookDTO>` (status, headers and body). No inner publisher is returned by `ResponseEntity.status(...).body(...)`, so `map` is sufficient.
 
-| Operator | When it runs | Example result |
-| --- | --- | --- |
-| `map(T -> R)` | A value arrives | `Mono<Book>` -> `Mono<BookDTO>` |
-| `flatMap(T -> Mono<R>)` | A value arrives, then composes inner publisher | `Mono<Boolean>` -> `Mono<AuthorDTO>` |
-| `switchIfEmpty` | Source completes without a value | Empty -> fallback value or error |
-| `then()` | Source successfully completes | `Mono<Void>` |
-| `thenReturn(value)` | Source successfully completes | `Mono<Book>` even if previous source emitted no value |
-| `collectList()` | Flux completes | `Mono<List<T>>` |
-
-```
-map(book -> BookDTO.fromBook(book))          -> Mono<BookDTO>
-map(id -> authorClient.getAuthor(id))        -> Mono<Mono<AuthorDTO>> (illustrative)
-flatMap(id -> authorClient.getAuthor(id))    -> Mono<AuthorDTO> (illustrative)
+```text
+JSON -> Jackson -> BookDTO -> @Valid -> Controller -> Service
+                                  |                      |
+                           Invalid request          Business rules
+                                  |                      |
+                       WebExchangeBindException    Mono.error(...)
+                                  +----------+-----------+
+                                       Controller advice
 ```
 
-`flatMap` calls the mapper and subscribes to its returned publisher when a value arrives. It flattens the nested result without blocking. `Mono.flatMap` expects a Mono; `flatMapMany` can compose a multi-value publisher. `Flux.flatMap` can merge concurrent inner publishers, so result order is not necessarily preserved. `thenReturn` ignores the preceding value and depends on completion rather than an `onNext` signal.
+`@NotBlank`, `@Null`, `@Size` and price constraints in `BookDTO` validate the input. Checking whether a title already exists is business validation: it requires a database query. For the shown DTO parameter, `WebExchangeBindException` is the WebFlux validation exception; `MethodArgumentNotValidException` is commonly associated with Spring MVC. Other WebFlux method-validation or decoding failures can use different exceptions.
 
-Lazy creation: `Mono.just(value)` evaluates its argument immediately; `Mono.fromSupplier(() -> value)` computes at subscription; `Mono.defer(() -> publisher)` constructs a publisher at subscription. AuthorService uses `switchIfEmpty(Mono.defer(() -> authorRepository.save(...)))` to avoid constructing the new entity and save publisher until needed. The non-deferred cold save would still wait for subscription to execute SQL. See AuthorService's diagram and examples.
+Compare the read endpoints: `/books` collects `Flux<BookDTO>` to a list and returns JSON; `/books/stream` returns the Flux as `text/event-stream` with a one-second delay between elements (a learning demonstration, not a requirement for streaming). A Flux does not automatically mean SSE: the HTTP media type determines how the response is written.
 
-## 2. Annotated WebFlux and validation
+## 2. Saving a book with R2DBC
 
-Bookstore uses `@RestController` and `@RequestMapping("/books")`. Spring chooses a method, resolves its parameters, decodes the body using codecs, validates arguments where applicable, invokes the method, subscribes to its result, and serializes the response. A DTO is a data transfer object; it represents the HTTP contract separately from the persistence entity.
+**Open:** `entity/Book.java`, `repository/BookRepository.java`, `application.yaml`, `schema.sql`.
 
-| Route | Behaviour |
-| --- | --- |
-| `GET /books` (optional `author`) | JSON list of all books or exact author match |
-| `GET /books?min=...&max=...` | Price range, inclusive SQL `BETWEEN` |
-| `GET /books/stream` (optional `author`) | Server-sent events (SSE) |
-| `GET /books/{bookId}` | A book, or not-found error |
-| `POST /books` | Create book, 201 on success |
-| `GET /books/{bookId}/authors` | Author list from AuthorService |
+R2DBC allows relational database operations to participate in a non-blocking pipeline, unlike ordinary JDBC. Spring Data R2DBC is not JPA: no Hibernate persistence context, automatic dirty checking or lazy-loaded relationships.
 
-`@GetMapping(params = {"min", "max"})` constrains **which method is selected**; `@RequestParam` binds values to method arguments. `@PathVariable` binds path segments. Neither annotation itself validates business meaning such as `min <= max`.
+The repository uses both derived queries (`existsByTitle`) and parameterized SQL (`findAllByAuthor`, `findBooksInPriceRange`). A `Flux<Book>` can emit multiple rows; `Mono<Boolean>` represents a single existence result. `Book.fromBookDTO` intentionally creates an entity without an ID so `save` recognizes it as new and PostgreSQL generates its identity. Use the returned saved book to obtain its generated ID.
+
+`@CreatedDate`, `@LastModifiedDate` and `@EnableR2dbcAuditing` populate timestamps through application-side entity callbacks. SQL defaults such as `DEFAULT CURRENT_TIMESTAMP` are a separate database mechanism; a default is used when the column is omitted or explicitly set to `DEFAULT`, not whenever a supplied value is null. A default alone also does not automatically update a timestamp on every update.
+
+### Why have a connection pool if I/O is non-blocking?
+
+Non-blocking threads and database connections are different resources. A request can release the event-loop thread while it waits for a database response, but the operation may still occupy a connection.
+
+```text
+Many HTTP requests -> few event-loop threads -> R2DBC pool -> PostgreSQL
+                                               max 20 connections
+                                                  |
+                                      additional requests wait for one
+```
+
+This service configures 5 initial connections, 20 maximum, 30-minute idle limit, 5-second acquisition timeout, and a `SELECT 1` validation query. Acquisition timeout concerns obtaining a connection, not executing a SQL query. More threads (including virtual threads) do not create more database capacity. Virtual threads can make blocking waits cheaper; they do not make JDBC a Reactive Streams API.
+
+The schema currently drops and recreates the books table at initialization. This is convenient for learning but not durable production migration practice, particularly because AuthorService retains its mappings.
+
+## 3. Calling another service with WebClient
+
+**Open:** `client/WebClientConfig.java`, `service/AuthorService.java` (the Bookstore HTTP client wrapper, not the remote service class).
+
+Bookstore owns books; AuthorService owns authors and their associations. They communicate through HTTP instead of directly reading each other's database.
 
 ```java
-return bookService.getAllBooks(author)
-        .collectList().map(ResponseEntity::ok);
+authorWebClient.post()
+        .uri("")
+        .bodyValue(authorDTO)
+        .retrieve()
+        .bodyToMono(AuthorDTO.class);
 ```
 
-The service returns `Flux<BookDTO>`; `collectList` yields one list; `map` yields `Mono<ResponseEntity<List<BookDTO>>>`. A response entity carries the HTTP status, headers and body. With the stream endpoint the Flux itself is returned and `produces = MediaType.TEXT_EVENT_STREAM_VALUE` selects SSE. `delayElements(Duration.ofMillis(1000))` demonstrates paced delivery rather than blocking sleeps. A batch buffers its elements before sending the response; an SSE stream sends events incrementally, subject to transport buffering. Once a response is committed, an error cannot replace its status with a new HTTP error response.
-
-### Request validation
-
-```java
-Mono<ResponseEntity<BookDTO>> createBook(@RequestBody @Valid BookDTO bookRequest)
-```
-
-`@RequestBody` decodes JSON to `BookDTO`, while `@Valid` invokes Jakarta Bean Validation. `@Null` rejects a supplied ID, `@NotBlank` rejects missing or blank title/author, `@Size` constrains title length, `@NotNull` requires price, and decimal limits constrain its range. `@DecimalMin` and `@DecimalMax` do not portably guarantee validation for floating-point types; consider `BigDecimal` if exact decimal semantics matter. Request validation is different from business validation, such as checking a duplicate book title.
-
-| Model | Typical body validation error |
-| --- | --- |
-| Spring MVC annotated controller | `MethodArgumentNotValidException` |
-| Spring WebFlux annotated controller | `WebExchangeBindException` |
-| Method-level constraints in modern WebFlux | `HandlerMethodValidationException` can apply |
-| Functional AuthorService | Explicit validator returns `Mono.error(ValidationException)` |
-
-Malformed JSON or argument conversion errors are different from constraint violations; Jakarta `ConstraintViolationException` and other validation exceptions can appear depending on the integration. In `GlobalExceptionHandler`, `ex.getFieldErrors().stream().map(...).toList()` converts field errors into `SubError(fieldName, error)`. This Java Stream processes a collection synchronously; it is not reactive backpressure or network streaming. Object-level errors are not included by `getFieldErrors()`.
-
-## 3. R2DBC mapping, schema and auditing
-
-### R2DBC versus JPA/JDBC
-
-| JPA / JDBC | Spring Data R2DBC |
-| --- | --- |
-| JDBC I/O ordinarily blocks the caller | Reactive relational driver exposes non-blocking publishers |
-| ORM may track entities in a persistence context | Explicit persistence operations; no JPA dirty checking |
-| JPA provider may support schema generation, proxies, relationship cascades | SQL schema/migrations and explicit relational mapping; no JPA `ddl-auto` |
-
-`BookRepository extends ReactiveCrudRepository<Book, Long>` offers derived methods such as `existsByTitle`. `@Query` overrides derived SQL with native database SQL (not JPQL). For instance `SELECT * FROM "Books" WHERE author = $1` uses a parameter placeholder and a quoted, case-sensitive PostgreSQL table name. `findBooksInPriceRange` returns a Flux from one query that may yield many rows. The parameter names in the Java API do not replace bound values or concatenate SQL.
-
-The `@Table` annotation maps the entity to its SQL table, `@Id` identifies the primary key, and Spring Data maps other persistent properties even without annotations. The default naming convention converts `createdAt` into `created_at`; `@Column` can override the name and coexist with auditing annotations. Field/property access and constructor materialization are separate from naming strategy; Spring Data can use generated accessors, reflection and constructors/setters depending on the model. Lombok provides the Java builder and accessors; it is not the persistence engine.
-
-### Identity and newness
-
-`Book.fromBookDTO` builds a Book without an ID or timestamps. With default ID-based state detection (no version or `Persistable` override), a null `Long` ID is new, so `save` inserts; a non-null ID is typically treated as existing, so `save` updates. PostgreSQL `GENERATED ALWAYS AS IDENTITY` creates the ID. Spring Data can retrieve generated IDs and populate the returned entity; this is not a guarantee of a complete row reload. Explicit insert/update, versioning and `Persistable.isNew` can change how newness is managed. Never rely on `save` as a general upsert.
-
-### Schema initialization and migrations
-
-`application.yaml` configures R2DBC, pooling and SQL init. Bookstore `schema.sql` drops and recreates `"Books"`; `data.sql` inserts three demo books. `spring.sql.init.mode: always` enables startup initialization. A `CREATE TABLE IF NOT EXISTS` statement alone does not add new columns to an existing table. An illustrative migration would be `ALTER TABLE "Books" ADD COLUMN quantity INTEGER;` (not implemented). Production uses versioned migrations rather than dropping data. R2DBC runtime access and a migration tool's JDBC connection can be configured separately. Current pool settings: 5 initial, 20 maximum connections, 30-minute max idle, 5-second acquire limit, `SELECT 1` validation. These are database pool settings, not WebClient HTTP timeouts.
-
-### Connection pooling versus thread utilization
-
-A connection pool reuses authenticated database connections, avoids repeated connection establishment and limits database resource consumption. Idle connections become eligible for eviction after the configured idle interval. The acquisition deadline limits waiting for a connection, **not SQL execution time**. The validation query checks a connection before it is handed out, subject to pool configuration. Spring Boot SQL initialization modes are `always`, `embedded` and `never`. R2DBC has no Hibernate `show-sql` setting; the configured Spring DatabaseClient and PostgreSQL driver loggers expose SQL, and the parameter logger may expose bound values.
-
-Consider 100 concurrent requests and a maximum of 20 connections, each held for 500 ms. Under ideal conditions (one operation per request, uniform durations, no extra overhead or timeouts):
-
-```
-0–0.5s    : requests  1–20
-0.5–1.0s  : requests 21–40
-1.0–1.5s  : requests 41–60
-1.5–2.0s  : requests 61–80
-2.0–2.5s  : requests 81–100
-```
-
-Idealized throughput is 20 / 0.5 = 40 operations per second and total time is about 2.5 seconds. Both JDBC and R2DBC face the same connection bottleneck. Reactive programming does not intrinsically make SQL faster.
-
-| Model | When 20 connections are occupied |
-| --- | --- |
-| JDBC + platform threads | Remaining requests may block threads waiting for connections or I/O. |
-| R2DBC | Pending acquisitions and I/O are represented by publishers; no dedicated thread has to wait for each request. |
-| JDBC + virtual threads | Supported blocking operations may unmount virtual threads from carrier threads; connection limits still apply. |
-
-Thread pools manage execution threads; connection pools manage database connections. Even 10,000 concurrent HTTP requests cannot acquire more than 20 database connections simultaneously from this pool. Actual throughput depends on database capacity, query and transaction duration, and acquisition limits. See [R2DBC Pool](https://github.com/r2dbc/r2dbc-pool) and [Java virtual threads](https://docs.oracle.com/en/java/javase/21/core/virtual-threads.html).
-
-### Application-level auditing versus database defaults
-
-```java
-@EnableR2dbcAuditing // application configuration
-```
-
-```java
-@CreatedDate
-LocalDateTime createdAt;
-
-@LastModifiedDate
-LocalDateTime updatedAt;
-```
-
-Annotations alone do not enable auditing. Spring Data's auditing callback runs before entity conversion; it fills creation and last modification metadata using the application clock (by default modification can also be populated on creation). On ordinary saves, persistent property values become bound SQL columns. Direct custom modifying queries can bypass entity callbacks. On insert, database identity generates the ID, but arbitrary database defaults (e.g. timestamps) are not automatically hydrated by every save operation.
-
-```mermaid
-flowchart TD
-    A[BookDTO] --> B[Book with null ID and timestamps]
-    B --> C[save: detect new entity]
-    C --> D[Auditing callback sets dates]
-    D --> E[Relational converter maps properties to columns]
-    E --> F[PostgreSQL INSERT generates ID]
-    F --> G[Saved entity with ID and application dates]
-    G --> H[BookDTO.fromBook copies dates]
-```
-
-Both timestamp columns in the schema have `DEFAULT CURRENT_TIMESTAMP`. A database default applies when a column is omitted or `DEFAULT` is requested, not when a non-null application value is explicitly supplied (or when SQL sends explicit null). It does not automatically refresh `updated_at` on updates; an explicit update/trigger is needed for database-managed modification dates. Defaults can help other SQL writers, including seed inserts, but dual clocks may differ. Application-generated `LocalDateTime` has no offset; for cross-region systems, decide on UTC/`Instant` and database timestamp semantics. Database-generated arbitrary values can be retrieved using explicit `RETURNING`/reload strategies if required. `BookDTO.fromBook` copies both dates from the persisted entity; it does not fetch them itself.
-
-## 4. WebClient and the HTTP lifecycle
-
-`service.AuthorService` in Bookstore is an HTTP client adapter, not the remote author business service. `WebClientConfig` builds one reusable bean at base URL `http://localhost:9090/authors`. A WebClient uses codecs and a reactive HTTP connector (Reactor Netty in the usual WebFlux setup); it does not use the R2DBC pool.
+The base URL is `http://localhost:9090/authors`. Read the chain as the construction of a POST operation. `bodyValue` supplies the request DTO; `retrieve` configures response extraction; `bodyToMono` describes decoding the response into an `AuthorDTO`. With this cold exchange, the HTTP request is triggered when the result publisher is subscribed to.
 
 ```mermaid
 sequenceDiagram
-    participant B as Bookstore service
-    participant W as WebClient and HTTP connector
+    participant B as Bookstore pipeline
+    participant W as WebClient / Reactor Netty
     participant A as AuthorService
-    participant D as AuthorDB
-    B->>W: Assemble post / uri / bodyValue / retrieve / bodyToMono
-    Note over B,W: No HTTP exchange yet for the cold publisher
-    B->>W: Subscription through composed pipeline
-    W->>A: HTTP request with JSON body
-    A->>D: Reactive database operations
-    D-->>A: Data or error
-    A-->>W: HTTP status, headers, body
-    W-->>B: Decoded DTO or onError
+    B->>W: Subscribe to response Mono
+    W->>W: Acquire or establish connection
+    W->>A: POST /authors, JSON body
+    A-->>W: HTTP status, headers, JSON body
+    W->>W: Status handling and body decoding
+    W-->>B: AuthorDTO or error signal
 ```
 
-`post()` selects the method; `uri("")` uses the base endpoint, URI templates substitute IDs; `bodyValue(authorDTO)` supplies the Java value to encode; `retrieve()` creates a response specification; `bodyToMono(AuthorDTO.class)` extracts one decoded response, `bodyToFlux(AuthorDTO.class)` extracts a sequence (e.g. a JSON array of authors). A response body must be consumed or released so transport resources can be managed. `toBodilessEntity()` consumes/releases the body and exposes status/headers in a `Mono<ResponseEntity<Void>>`; `then()` discards that entity.
-
 | Header | Meaning |
-| --- | --- |
-| `Content-Type: application/json` | Format of a request body (or response body when on response) |
-| `Accept: application/json` | Client prefers a JSON response |
+|---|---|
+| `Content-Type: application/json` | Format of the request body |
+| `Accept: application/json` | Preferred response format |
 
-The bean sets both as default headers. A GET need not have a body or Content-Type, and Accept is not a guarantee that the server responds in that format. The remote batch authors route returns JSON and its `/stream` sibling explicitly selects SSE. `retrieve()` is convenient for normal body decoding/status handling; `exchangeToMono`/`exchangeToFlux` are useful when status-dependent response decoding is needed and require careful response-body handling. All are reactive APIs; actual I/O depends on the connector.
+Both are configured as default headers. They are not the same thing. The server may reject an unsupported request format or may be unable to produce the requested response format. WebClient codecs perform JSON serialization and deserialization. `bodyToFlux(AuthorDTO.class)` can decode a JSON array as individual elements; `toBodilessEntity()` obtains status and headers without retaining a body. The latter followed by `then()` gives `Mono<Void>` in the link method.
 
-## 5. Reactive error handling
+## 4. Understanding reactive error handling
 
-### Java functional interfaces and exact operator contracts
+This is the foundation for understanding the rest of the client code. Imagine that a repository or HTTP request fails. Its publisher sends an `onError` signal downstream; it does not emit an ordinary value. Consequently `map` and `flatMap` callbacks that need a value are skipped.
+
+### 4.1 Why does the generic signature look complicated?
+
+A Java function accepts one value and returns another:
 
 ```java
 @FunctionalInterface
@@ -213,65 +108,72 @@ interface Function<T, R> {
 }
 ```
 
-A lambda is an implementation of a functional interface (one abstract method). `T` is the input type; `R` is the returned type. `Predicate<T>` returns boolean from `test(T t)`; `Consumer<T>` returns void from `accept(T t)`; `Supplier<T>` returns T from `get()`; `BiFunction<T,U,R>` returns R from `apply(T t,U u)`.
-
-The wildcard `? super Throwable` allows a function accepting Throwable or a supertype (such as Object); `? extends Throwable` permits a subtype as its result. `? extends T` permits a publisher of a subtype of the pipeline's element type.
+The relevant Reactor signatures (untyped overloads) are:
 
 ```java
-// Mono<T> API (untyped overloads)
+// Mono<T>
 Mono<T> onErrorMap(Function<? super Throwable, ? extends Throwable> mapper);
 Mono<T> onErrorResume(Function<? super Throwable, ? extends Mono<? extends T>> fallback);
 
-// Flux<T> API (untyped overloads)
+// Flux<T>
 Flux<T> onErrorResume(Function<? super Throwable, ? extends Publisher<? extends T>> fallback);
 ```
 
-The general learning signature `Function<? super Throwable, ? extends Publisher<? extends T>>` describes a function that takes an error and returns a compatible reactive publisher. That is the Flux overload; Mono specifically requires a compatible Mono. Both also have overloads for matching exception classes or predicates. The class-based overload supplies the matching subtype to the callback.
+Read the Flux fallback type from the outside in:
 
-| Operator | Callback | Effect |
-| --- | --- | --- |
-| `doOnError` | Consumer | Observe/log; error continues if callback succeeds |
-| `onErrorMap` | Function from Throwable to Throwable | Change exception type/message; still failure |
-| `onErrorResume` | Function from Throwable to publisher | Subscribe to replacement publisher; may recover |
-| `onErrorReturn` | Constant fallback value | Recover with value |
-| `switchIfEmpty` | Alternate publisher | React only to empty completion, not failure |
+```text
+Function< ? super Throwable, ? extends Publisher<? extends T> >
+          input              output
+          accepts an error   returns a compatible publisher of T values
+```
 
-`Mono.error(ex)` signals failure; `Mono.just(ex)` emits ex as data. An API can explicitly interpret that data as an error, as WebClient `onStatus` does (section 6).
+`? super Throwable` allows a function accepting `Throwable` or a supertype. `? extends T` allows values of T or a subtype. Mono's overload specifically requires a Mono, while Flux can accept a compatible Publisher. Class-based overloads let us handle specific exception types; their callback receives that type.
 
-### Why multiple error handlers can run
+Other interfaces encountered in this project: `Predicate<T>.test(T)` returns a boolean (retry filter), `Consumer<T>.accept(T)` returns void (logging), and `BiFunction<T,U,R>.apply(T,U)` returns R (retry exhaustion factory).
 
-Reactive handlers are not mutually exclusive catch clauses. Each operator receives what its immediate upstream produces. It cannot catch errors generated later downstream.
+### 4.2 Transforming an error is not recovering from it
+
+| Operator | Callback result | What happens next? |
+|---|---|---|
+| `doOnError` | Nothing (`void`) | Observes the error; normally propagates it |
+| `onErrorMap` | Throwable | Propagates a transformed error |
+| `onErrorResume` | Publisher | Subscribes to an alternative sequence |
+| `onErrorReturn` | Fallback value (argument) | Emits the value and completes |
+| `switchIfEmpty` | Alternative publisher (argument) | Only handles empty successful completion |
+
+`Mono.error(ex)` creates a failing publisher. `Mono.just(ex)` creates a publisher that emits the exception as a normal value. This distinction becomes important with WebClient's `onStatus` contract below.
+
+### 4.3 Will only the nearest error handler execute?
+
+**No.** Unlike mutually exclusive Java catch clauses, reactive operators form a chain. Each operator examines the signal received from its immediate upstream. Consider this illustrative example (not added to the service):
 
 ```java
-// Illustrative pipeline — not added to Bookstore.
-Mono.<String>error(new IllegalArgumentException("invalid"))
-        .doOnError(IllegalArgumentException.class, ex -> log.info("observed"))
+Mono.<String>error(new IllegalArgumentException("Invalid request"))
+        .doOnError(IllegalArgumentException.class, ex -> log.info("Observed"))
         .onErrorMap(IllegalArgumentException.class,
-                ex -> new IllegalStateException("mapped", ex))
+                ex -> new IllegalStateException("Mapped", ex))
         .onErrorResume(IllegalStateException.class,
                 ex -> Mono.just("fallback"))
         .map(String::toUpperCase);
-// Emits FALLBACK then completes.
 ```
 
-```mermaid
-flowchart TD
-    A[IllegalArgumentException] --> B[doOnError logs same error]
-    B --> C[onErrorMap transforms to IllegalStateException]
-    C --> D{onErrorResume matches?}
-    D -->|Yes| E[Subscribe to fallback]
-    D -->|No| F[Propagate failure]
-    E -->|Value| G[Normal map runs again]
-    E -->|Empty success| H[Complete without value]
-    E -->|Failure| I[New error reaches downstream handlers]
+```text
+IllegalArgumentException
+        | doOnError          logs Observed; same error continues
+        | onErrorMap         replaces it with IllegalStateException
+IllegalStateException
+        | onErrorResume      subscribes to Mono.just("fallback")
+"fallback"
+        | map                ordinary value processing resumes
+"FALLBACK" -> complete
 ```
 
-A second `onErrorMap(IllegalArgumentException.class, ...)` after the first mapping would not match an `IllegalStateException`. A broad handler could still match. When fallback fails, a later matching operator may handle the new failure. Upstream operators will not see an error generated by their downstream neighbors. Normal `map` and `flatMap` are skipped until a value is produced by successful recovery. Recovery replaces the failed sequence; it does not resume an already terminated source at the failing statement. Throwing from a logging or mapper callback can itself generate failure.
+All three error operators run here. If a later handler matched only `IllegalArgumentException`, it would skip the transformed `IllegalStateException`. Once a handler successfully recovers, later error handlers have no error to handle, unless the fallback or subsequent processing fails. An earlier operator cannot catch an error produced downstream of it. Recovery does not restart the failed source from its last statement.
 
-### Why a traditional try-catch is not enough
+### 4.4 Why can't I use a normal try-catch?
 
 ```java
-// Illustrative: catches synchronous assembly failures only.
+// Illustrative: only synchronous exceptions during assembly are caught here.
 try {
     return authorWebClient.get().uri("/1").retrieve().bodyToMono(AuthorDTO.class);
 } catch (RuntimeException ex) {
@@ -279,26 +181,30 @@ try {
 }
 ```
 
-Once the method returns, the stack frame is gone; a later network error is an `onError` signal delivered to the subscriber. A catch around `subscribe()` is not a replacement either: signals can arrive later, and even synchronous reactive errors are generally delivered as signals. A blocking terminal call can throw to its caller, but blocking is not the solution for WebFlux. Use operators or framework exception handlers. Ordinary synchronous validation outside a publisher can still throw in the normal Java way; a mapper or deferred supplier can bring that work inside the reactive error flow.
+When this method returns the Mono, the Java stack frame containing `try` is gone. The request can fail later during subscription. That error is delivered as a signal, not thrown back into the earlier stack frame. A `try-catch` around `subscribe()` is not a substitute either. Handle errors within the pipeline. A local `try-catch` can still be useful for genuinely synchronous work inside a callback.
 
-## 6. HTTP error mapping and global handlers
+## 5. Mapping HTTP errors
 
-`retrieve()` treats HTTP 4xx/5xx as errors by default. `WebClientResponseException` contains an HTTP error response (status, headers, body, and possibly a status-specific subclass); `WebClientRequestException` represents request/transport failures such as a failed connection and may wrap a lower-level cause. Decode errors and Reactor timeouts can be different exception types. Do not treat every failure as a remote HTTP response.
+**Open:** `WebClientConfig.java`, `service/AuthorService.java`, `error/GlobalExceptionHandler.java`.
 
-The relevant WebClient callback takes a `ClientResponse` and returns a publisher of a Throwable:
+There are two different layers: the remote service returns an HTTP status; our client converts that response into a reactive error; our controller advice converts a resulting exception into an HTTP response for the original caller.
+
+```text
+AuthorService HTTP 404 -> WebClient status handler -> domain exception
+      -> Bookstore error signal -> controller advice -> Bookstore HTTP response
+```
+
+`retrieve()` already turns 4xx and 5xx statuses into `WebClientResponseException` by default. `onStatus` customizes the mapping; it is not required simply to make a failure propagate. The exact callback contract is:
 
 ```java
-ResponseSpec onStatus(Predicate<HttpStatusCode> statusPredicate,
+ResponseSpec onStatus(
+        Predicate<HttpStatusCode> statusPredicate,
         Function<ClientResponse, Mono<? extends Throwable>> exceptionFunction);
 ```
 
-The function returns `Mono.just(exception)` to supply an exception **to WebClient**, which then signals that exception as a failure. Returning `Mono.empty()` suppresses status-as-error handling and lets the response proceed through normal decoding. This is why using `switchIfEmpty` inside the error-body decoder is important when you want to guarantee an error even if the response has no body. An invalid body can still cause a decoding exception before that fallback.
+Notice that it expects a Mono containing a Throwable **as its value**. The WebClient infrastructure then propagates that Throwable as an error. Returning `Mono.empty()` from a matching status handler suppresses that status's error treatment.
 
-`defaultStatusHandler` in `WebClientConfig` matches 5xx, logs the status, and calls `response.createException()` to create a `WebClientResponseException`. Request-specific status handlers are applied before defaults; defaults run in registration order, then built-in status handling applies if no registered match. The custom 5xx handler adds logging rather than changing the basic exception type.
-
-### Linking a book and retrieving authors
-
-From `linkBookToAuthor` (same pattern in `getAuthorsFromBook`):
+From `linkBookToAuthor` (excerpt):
 
 ```java
 .onStatus(HttpStatusCode::is4xxClientError, response -> {
@@ -310,59 +216,39 @@ From `linkBookToAuthor` (same pattern in `getAuthorsFromBook`):
             .switchIfEmpty(Mono.fromSupplier(() ->
                     new IllegalArgumentException("Invalid author-book mapping request")));
 })
-.toBodilessEntity()
-.then();
 ```
 
-`getAuthorsFromBook` uses the same 4xx strategy but labels 404 as a missing Book, then decodes successful bodies into a `Flux<AuthorDTO>`. Its 404 meaning is an assumption: AuthorService's join cannot prove book existence and its current functional routing does not explicitly map that exception to 404. AuthorService's simpler error record (`message`, `httpStatus`) and Bookstore's record (also `errors`) are not a shared schema; compatible decoding may work with missing fields but should not be assumed for arbitrary error bodies.
+The 404 case produces a domain exception; other 4xx cases try to decode the error body. The empty-body fallback ensures a Throwable is still supplied; malformed JSON is a separate decoding failure. `defaultStatusHandler` in the configuration handles 5xx by logging and using `response.createException()`. Request-specific `onStatus` handlers have priority over default handlers; this selection is distinct from a chain of Reactor error operators.
 
-**Is explicit error handling for linking required?** Failure propagation is required to avoid falsely reporting success; the custom `onStatus` is optional because `retrieve()` already propagates 4xx/5xx. It is useful if the service deliberately translates known remote statuses into a local HTTP contract. Keep `then()` and the caller's `thenReturn(book)` so a mapping failure cannot look like success. A broad 4xx-to-400 mapping is a simplification; not every remote 4xx means the caller sent invalid input.
+The two main client exception families are:
 
-### Annotated global exception handling
+- `WebClientResponseException`: an HTTP error response was received (default status mapping).
+- `WebClientRequestException`: the request/exchange failed at the transport level, for example a connection failure.
 
-`@RestControllerAdvice` applies to annotated WebFlux controllers, and `@ExceptionHandler` selects how to render errors. A matching exception handler generally prefers the most specific type within the same advice; cause matching and ordering across multiple advices can affect selection. This is different from Reactor operator chaining: each operator independently sees its upstream error, while the framework resolves a handler for a request failure. A handler may itself fail, in which case normal error infrastructure takes over where possible.
+The Bookstore `@RestControllerAdvice` maps `ResourceNotFoundException` to 404, `IllegalArgumentException` and DTO validation errors to 400, and `WebClientRequestException` to 503. Specific exception matches are generally preferred within an advice. Reactor timeout and retry-exhaustion errors are not necessarily `WebClientRequestException`; the current advice does not explicitly map them. The AuthorService functional router does not reliably supply every 404 or error-body format assumed by this client. These are existing contract limitations, not required framework behaviour.
 
-| Current handler | HTTP result |
-| --- | --- |
-| `ResourceNotFoundException` | 404 |
-| `IllegalArgumentException` | 400 |
-| `WebExchangeBindException` | 400 with field errors |
-| `WebClientRequestException` | 503 |
+## 6. What if AuthorService is slow or unavailable?
 
-`Mono<ResponseEntity<ApiError>>` wraps the intended response; `Mono.just` does not turn it into background work. No explicit handler for `WebClientResponseException` or exhausted-retry `RuntimeException` is present, so those failures are left to default framework handling (typically 500 for an otherwise unclassified failure). Logging is not recovery. A remote 503 response and a local connection failure do not automatically map to the same status. Do not expose arbitrary remote error bodies to clients in production. AuthorService's functional routes instead use router-level error filters; its `@RestControllerAdvice` is not their global fallback.
+**Open:** `service/AuthorService.java` → `createAuthor`.
 
-## 7. Timeouts and retries
+First distinguish three timeouts:
 
-### Timeouts apply at different layers
-
-```
-Subscribe -> pool acquire / DNS -> TCP connect -> send request -> receive response -> decode DTO
-                                  | connect timeout |
-                                                       | response read intervals |
-|---------------- Mono.timeout(2s) before a value/completion --------------------|
+```text
+Acquire connection -> establish TCP -> send HTTP -> receive response -> decode DTO
+                      |                           |
+                connect timeout              response timeout
+|------------------- Reactor Mono.timeout (for this pipeline) ------------------|
 ```
 
-| Type | What it limits | Common failure |
-| --- | --- | --- |
-| Connect timeout | Establishing a new TCP connection (not pool/DNS/HTTP response time) | Netty connect exception, potentially wrapped by WebClient |
-| Response timeout | Reactor Netty time between network-level reads while receiving a response | Netty read timeout, potentially wrapped depending on stage |
-| Reactor `Mono.timeout` | Time from subscription to the required upstream signal; here includes request and body decoding | `java.util.concurrent.TimeoutException` |
+| Timeout | What it limits |
+|---|---|
+| Connection timeout | Establishing a new TCP connection (not pool acquisition) |
+| Reactor Netty response timeout | Maximum interval between network reads while receiving an HTTP response |
+| Reactor `Mono.timeout` | Time until the upstream Mono produces its result or terminates |
 
-A pooled HTTP connection can skip the new TCP connection phase. TLS handshake, pool acquire and DNS can have their own timeouts. A response timeout is not necessarily a whole-response wall-clock budget: a long response can keep making progress. For Flux, timeout commonly measures gaps between emissions (including the initial wait); for Mono, the value or empty completion ends the wait. Cancellation on a timeout requests upstream cancellation, but the remote service may already have committed.
+The WebClient configuration does not explicitly set transport connection or response timeouts. Only `createAuthor` has the two-second Reactor timeout; linking and author lookup do not have that same policy.
 
-The current `WebClientConfig` does **not** explicitly configure Reactor Netty connect or response timeouts. Only `createAuthor` has `.timeout(Duration.ofSeconds(2))`; neither mapping nor author lookup has this explicit timeout. The connector can still have its own defaults. A possible future setup (illustrative only) is:
-
-```java
-HttpClient httpClient = HttpClient.create()
-        .option(ChannelOption.CONNECT_TIMEOUT_MILLIS, 1000)
-        .responseTimeout(Duration.ofSeconds(2));
-WebClient.builder()
-        .clientConnector(new ReactorClientHttpConnector(httpClient));
-```
-
-These illustrative values are not recommendations for every service; choose budgets from expected latency and reliability requirements.
-
-### Retry configuration in `createAuthor`
+### How the retry is configured
 
 ```java
 .timeout(Duration.ofSeconds(2))
@@ -377,169 +263,114 @@ These illustrative values are not recommendations for every service; choose budg
                         signal.failure())))
 ```
 
-`retry(2)` resubscribes for any eligible error by default; `retryWhen(Retry...)` supports selective retry, timing and exhaustion behaviour. Resubscription to the cold WebClient publisher sends another HTTP request, not a continuation of the old request. A retry delay is scheduled, not implemented as a blocking sleep. `Retry.backoff(2, 300ms)` means **one initial attempt + at most two retries**.
+1. An attempt that does not emit in two seconds fails with Reactor's `java.util.concurrent.TimeoutException`.
+2. The filter permits that exception to trigger a retry. It does not retry every network or HTTP error.
+3. Retry waits according to exponential backoff and resubscribes upstream, making another request. Jitter introduces randomness to avoid many clients retrying simultaneously.
+4. `2` means two retries **after** the initial attempt (three attempts maximum). `totalRetries()` starts at zero before the first retry. Once exhausted, our callback produces a runtime exception with the original failure as its cause.
 
-```
-Without jitter (illustrative):
-Attempt 1: 0s ------ 2s timeout
-                        wait 300ms
-Attempt 2:              2.3s ------ 4.3s timeout
-                                       wait 600ms
-Attempt 3:                             4.9s ------ 6.9s timeout
-                                                    propagate exhaustion
-```
-
-Exponential backoff doubles nominal intervals (300ms, 600ms; a third retry would use 1200ms but this code permits only two). Default jitter factor is 0.5: randomization spreads simultaneous retries, bounded by configured min/max backoff. Thus actual timing differs from the idealized timeline; `.jitter(0)` disables jitter. No outer total deadline is configured here.
-
-| Callback | Type / meaning |
-| --- | --- |
-| `.filter(...)` | `Predicate<Throwable>`; only a direct `TimeoutException` matches here |
-| `.doBeforeRetry(...)` | `Consumer<Retry.RetrySignal>`; logs before each retry trigger |
-| `.onRetryExhaustedThrow(...)` | `BiFunction<RetryBackoffSpec, Retry.RetrySignal, Throwable>`; chooses final failure |
-
-`totalRetries()` is zero-based at the first retry signal; adding one produces the human-readable retry index. `signal.failure()` preserves the last cause. HTTP 400/500 and a `WebClientRequestException` wrapping a network exception are not the direct timeout type selected by this filter. Non-matching failures propagate immediately. The message saying the service is down is not proof of an outage; a timeout can have several causes.
-
-### Operator order and time budgets
-
-```
-Current: request -> timeout(2s) -> retryWhen -> doOnError(WebClientResponseException)
-                                      |
-                              resubscribe upstream
-Alternative: request -> retryWhen -> timeout(2s)
-                                    overall wait for result including retry delays
+```text
+Approximate all-timeout timeline (ignoring jitter and scheduling overhead)
+Attempt 1 |-- 2s --|  wait ~300ms
+Attempt 2          |-- 2s --|  wait ~600ms
+Attempt 3                   |-- 2s --| -> exhaustion
 ```
 
-In the current chain each retry resubscribes through `timeout`, resetting its per-attempt budget. Placing timeout after retry measures the composed result, and retry does not see that downstream timeout. If `onErrorMap(TimeoutException.class, ...)` is placed before the retry filter, it can hide the original type and prevent retry. Placing it after retry lets retry see original errors; after exhaustion the configured exception is already a RuntimeException, so a TimeoutException-only mapping will not match it. The actual implementation customizes the exhaustion error rather than using a separate `onErrorMap`.
+Reactor's backoff uses jitter by default; the first delay is constrained by the configured minimum. Exact delays are not fixed. `doBeforeRetry` observes retry signals; the separate `doOnError(WebClientResponseException.class, ...)` after retry logs matching final HTTP failures, not every failed attempt.
 
-The downstream `doOnError(WebClientResponseException.class, ...)` prints HTTP response details; it does not see intermediate failures swallowed by retries or the final exhaustion RuntimeException. `doBeforeRetry` logs retry events. A 5xx may be logged both by default status handling and by the final HTTP-specific observer; this is logging, not double recovery.
+**Operator order matters:** `source.timeout(2s).retryWhen(...)` times each attempt independently, whereas `source.retryWhen(...).timeout(2s)` imposes a timeout on the overall retrying Mono. Neither guarantees the remote operation did not commit. Cancellation may stop waiting locally while the server continues its work. Retrying a POST therefore requires careful idempotency design, not just a retry policy.
 
-Only retry operations that can safely be repeated under uncertain results. Author creation tries to reuse an existing author by name, but its concurrent find-then-insert is not atomic. A POST is not inherently idempotent; a timeout can occur after the remote write. See the next sections for the association's stronger database-enforced idempotency.
+## 7. Putting it all together: create a book
 
-## 8. Creating a book across two services
+**Open:** `service/BookService.java` → `createBook`.
 
-The workflow in `BookService.createBook` is deliberately explicit. Each dependent operation uses `flatMap` because it returns a publisher and needs a previous value.
+We need the author's ID from AuthorService and the generated book ID from the local database before linking them. Follow each publisher type:
+
+```text
+existsByTitle(title)          Mono<Boolean>
+      | flatMap
+createAuthor(...)             Mono<AuthorDTO>
+      | flatMap
+bookRepository.save(...)      Mono<Book>
+      | nested flatMap (both IDs now available)
+linkBookToAuthor(...)         Mono<Void>
+      | thenReturn(book)
+                              Mono<Book>
+      | map(BookDTO::fromBook)
+                              Mono<BookDTO>
+```
+
+If the title exists, the first `flatMap` returns `Mono.error(new IllegalArgumentException(...))` instead of calling AuthorService. If it does not, execution progresses through the stages. Nesting the callbacks makes both `authorDTO` and `book` available when needed.
 
 ```java
-return bookRepository.existsByTitle(bookRequest.getTitle())
-        .flatMap(exists -> {
-            if (exists)
-                return Mono.error(new IllegalArgumentException(
-                        "Book with title:" + bookRequest.getTitle() + " already exists!"));
-            return authorService.createAuthor(new AuthorDTO(null,
-                    bookRequest.getAuthor(), "CREATED BY BOOK SERVICE"));
-        })
-        .flatMap(authorDTO -> {
-            return bookRepository.save(Book.fromBookDTO(bookRequest))
-                    .flatMap(book -> {
-                        return authorService.linkBookToAuthor(authorDTO.id(), book.getId())
-                                .thenReturn(book);
-                    });
-        })
-        .map(BookDTO::fromBook);
+return bookRepository.save(Book.fromBookDTO(bookRequest))
+        .flatMap(book -> {
+            return authorService.linkBookToAuthor(authorDTO.id(), book.getId())
+                    .thenReturn(book);
+        });
 ```
 
-The actual method also ends with `doOnSuccess` to log the book ID. Intermediate types:
+Why not `map` after linking? Its return type is `Mono<Void>`, which emits no value. `thenReturn(book)` waits for successful completion and emits the known book. It will not emit if linking fails. We do not subscribe manually; the entire chain stays connected to the controller response.
 
-| Step | Type | Why |
-| --- | --- | --- |
-| Check duplicate title | `Mono<Boolean>` | Decide whether to proceed |
-| Create/reuse remote author | `Mono<AuthorDTO>` | Need remote author ID |
-| Persist local book | `Mono<Book>` | Need generated book ID |
-| Link both IDs | `Mono<Void>` | Only completion/failure needed |
-| `thenReturn(book)` | `Mono<Book>` | Emit saved book after linking succeeds |
-| `map(BookDTO::fromBook)` | `Mono<BookDTO>` | Return API representation |
+## 8. What happens if linking fails?
 
-An inner lambda captures `authorDTO` from its enclosing lambda, so both IDs are in scope when linking. `flatMap` on `Mono<Void>` would never receive a value; `thenReturn(book)` waits for successful completion instead. If mapping fails, its error skips `thenReturn` emission, `map` and the success log. `doOnSuccess` on a Mono also runs on empty success with a null argument; the current code assumes a non-empty result and could throw if that assumption changes. It is not an after-commit notification.
+**Open:** `@Transactional` on `BookService.createBook`.
+
+Spring wraps the returned publisher in a transaction through a proxy. For a reactive R2DBC transaction, subscription begins the transaction and Reactor Context carries the transaction-bound resources (rather than just a thread-local connection). Operations participating in that transaction use those resources. Successful completion commits; a rollback-eligible failure rolls back. Independent subscriptions or proxy-bypassing self-invocation can break these assumptions.
 
 ```mermaid
 sequenceDiagram
-    participant C as Client
     participant B as Bookstore
     participant BD as BookstoreDB
     participant A as AuthorService
     participant AD as AuthorDB
-    C->>B: POST /books
     B->>BD: Begin local transaction; check title
-    B->>A: POST /authors
-    A->>AD: Find or create author; local commit
-    A-->>B: AuthorDTO with ID
-    B->>BD: Insert book (uncommitted)
-    BD-->>B: Book with ID
-    B->>A: POST /authors/{authorId}/books/{bookId}
-    A->>AD: Insert association if absent; local commit
-    A-->>B: Mapping success
+    B->>A: Create or retrieve author
+    A->>AD: Find or insert author, commit locally
+    A-->>B: Author ID
+    B->>BD: Insert book, obtain ID (uncommitted)
+    B->>A: Link author ID and book ID
+    A->>AD: Insert association, commit locally
+    A-->>B: Success
     B->>BD: Commit local transaction
-    B-->>C: 201 BookDTO
 ```
 
-This diagram shows the intended successful path assuming transactional proxy interception and reactive transaction management. It does not mean the remote service participates in the Bookstore transaction. The author service can commit the association before Bookstore commits the book.
+This is the successful path, assuming the transaction proxy and reactive transaction manager are active. `@Transactional` in Bookstore does not span both databases.
 
-## 9. Transactions, concurrency and consistency
+| Failure | What may remain? |
+|---|---|
+| Author creation succeeds, book insert fails | Author remains in AuthorDB |
+| Book insert succeeds, linking fails | Bookstore may roll back; remote outcome may be uncertain |
+| Link commits remotely, local commit fails | Association can reference a missing book |
 
-### Reactive transaction boundary
+### The checked exception detail
 
-`@Transactional` on Bookstore `createBook` causes Spring's transactional proxy to wrap the returned publisher. With `ReactiveTransactionManager` and R2DBC, transaction resources are bound to Reactor Context, not simply a thread-local connection. Subscription starts the local transaction; participating repository operations use the transaction-bound connection; completion triggers commit or rollback rules. Independent subscriptions, separate databases, and HTTP calls are not automatically enlisted. The controller constructs its HTTP response from the transactional service result. Transactional write methods must be invoked through the Spring proxy for interception; ordinary self-invocation can bypass it.
+`ResourceNotFoundException extends Exception` is checked. Spring's usual rollback rule covers `RuntimeException` and `Error`, not every checked exception. Even though `Mono.error(checkedException)` propagates the failure, it does not automatically make it rollback-eligible. If a mapped 404 occurs after the book insert, the local transaction may commit and still propagate the error. A configured rollback rule such as `rollbackFor = ResourceNotFoundException.class` or an unchecked domain exception would change that, but neither has been implemented. Do not recover a failure inside a transaction unless a successful commit after recovery is intended.
 
-```mermaid
-flowchart TD
-    A[Subscribe to transactional service] --> B[Begin BookstoreDB transaction]
-    B --> C[Check title, remote author call, local insert, remote link]
-    C -->|Successful completion| D[Commit local DB]
-    C -->|Unchecked failure / rollback rule| E[Rollback local DB]
-    C -->|Checked failure without rollback rule| F[May commit local DB and propagate error]
-    C -->|Cancellation| G[Rollback in modern reactive Spring]
-    D --> H[Return success if commit succeeds]
+**Is explicit error mapping while linking necessary?** No for basic failure propagation, yes if you want that particular domain exception mapping. Do not remove propagation or swallow the failure. The default status handler also produces an error for unsuccessful HTTP 4xx/5xx responses. Changing rollback or API semantics requires a separate decision.
+
+### Why the title existence check is insufficient
+
+```text
+Request A: exists(title) -> false ---- INSERT title -> succeeds
+Request B: exists(title) -> false ---- INSERT title -> can also succeed
 ```
 
-Default rollback rules include `RuntimeException` and `Error`, not arbitrary checked exceptions. Here `ResourceNotFoundException extends Exception`, so a mapped remote 404 after insertion can propagate **without triggering the default local rollback**. `IllegalArgumentException` and most WebClient runtime errors normally trigger rollback. Spring can be configured with `rollbackFor`, a different global rollback default, or an unchecked domain exception; none has been added. A rollback is still possible for other reasons (e.g. DB rollback-only state), so checked exception does not guarantee commit either. Avoid recovering a failure inside the transaction to a successful publisher unless committing is intended. HTTP advice runs outside the service transaction and does not retroactively change its outcome.
+The books table has no unique title constraint; two requests can both pass the pre-check. A database constraint is needed if title uniqueness is truly the business rule. AuthorService's link table does enforce a unique pair with `ON CONFLICT DO NOTHING` (see Part 1), but that does not make the full create-book workflow idempotent.
 
-### Separate databases and failure scenarios
+A local rollback cannot undo remote writes. A real distributed system needs explicit ownership, idempotency and failure-recovery decisions. Here Bookstore keeps an author name in addition to the remote relationship, with no automatic synchronization. Holding a local DB transaction open during HTTP calls can also occupy a pooled connection for longer. Compensation or asynchronous coordination could be explored in later learning modules, not added here.
 
-| Failure | BookstoreDB | AuthorDB |
-| --- | --- | --- |
-| Remote author call fails before local insert | No new book | Author might already exist/commit despite lost response |
-| Local insert fails | No committed new book if rolled back | Author may remain |
-| Mapping call fails after book insert | Rollback for eligible error; checked-error caveat above | Link may have committed before response was lost |
-| Remote mapping succeeds, local commit fails | Book not reliably committed | Mapping may remain with nonexistent book ID |
+## Revision checkpoint
 
-There is no cross-database FK from `author_books.book_id` to BookstoreDB and no shared atomic transaction. AuthorDB owns authors and mapping; BookstoreDB owns books. The `Book.author` string also duplicates author information and is not synchronized by the relationship. That may be acceptable in a learning project but needs an explicit ownership/denormalization decision in a real system. Holding a local transaction/pooled connection across remote calls also increases transaction duration and pool pressure. Production could use a deliberately designed consistency workflow (such as compensation or asynchronous coordination), but no saga/outbox or other new architecture is implemented.
+Trace one create request in the code and answer:
 
-### Race conditions and idempotency
+- Why do we use `map` to build a `ResponseEntity` but `flatMap` to invoke a repository or WebClient method?
+- Does an `onErrorMap` stop a later `onErrorResume` from running? When can several error handlers execute?
+- Why does WebClient `onStatus` return `Mono.just(exception)` while a service often returns `Mono.error(exception)`?
+- With two retries, how many requests are possible? What is the effect of placing `timeout` before versus after retry?
+- If the remote link fails, will `thenReturn` emit the book? Will the local transaction always roll back? Can it undo a remote commit?
 
-```mermaid
-sequenceDiagram
-    participant A as Request A
-    participant B as Request B
-    participant D as BookstoreDB
-    A->>D: existsByTitle(X) = false
-    B->>D: existsByTitle(X) = false
-    A->>D: INSERT X
-    B->>D: INSERT X
-    Note over D: Current schema has no UNIQUE title constraint
-    D-->>A: Can succeed
-    D-->>B: Can succeed too
-```
+**Review notes, not implemented changes:** align remote status/body contracts and rollback rules; decide uniqueness/idempotency requirements; set appropriate timeout policies; avoid destructive schema initialization with persistent remote mappings; avoid logging sensitive full HTTP bodies or SQL parameters in production. Other current limitations: author lookups do not verify local book existence; price range ordering is not validated; `doOnSuccess` can receive null on empty completion; DTO constraints differ between services. Consider exact decimal money types, externalized configuration and standard application logging later.
 
-A pre-check is not a concurrency guard. With the current table, both transactions may insert the same title. A unique constraint (if title uniqueness is the intended domain rule) gives database-level enforcement; the application should map the specific violation appropriately. A duplicate check can still be useful for a friendly error but does not replace a constraint. Normalizing title/author strings and deciding what constitutes the same book is a domain decision.
+### References for deeper reading
 
-The AuthorService association table has composite PK `(author_id, book_id)` and `ON CONFLICT ... DO NOTHING`, so repeating the same valid mapping leaves one row even with concurrent requests. The author table has a unique name, but its read-then-save can still fail on a race. Idempotency of the mapping does not make the full create-book operation idempotent: repeated POSTs can create duplicates or return a different error, and a client losing the response cannot know what committed. A stable idempotency key and appropriate persistence/constraints could address that in production, subject to design approval.
-
-## 10. Review findings — not implemented
-
-- **Rollback semantics:** decide whether every mapping failure should roll back the local book, including the checked `ResourceNotFoundException`. Keep failure propagation; approve rollback rule/exception changes separately.
-- **Remote error contracts:** current explicit mapping 404 assumes an author/book is absent. Functional AuthorService may not produce that 404; 4xx error bodies may be incompatible, and 5xx/retry exhaustion are not explicitly mapped to a gateway/service-unavailable response. Align contracts before changing mapping logic.
-- **Concurrency and retries:** no unique book-title constraint; remote get-or-create is race-prone. Timeout retry can repeat an operation that already committed. Add constraints and define idempotency semantics before broadening retries. Only author creation has an explicit Reactor timeout; a shared policy or per-operation budget can be considered.
-- **Distributed consistency:** local rollback cannot undo remote commits. A mapping can be orphaned if book commit fails, especially given the absence of a cross-service FK. Avoid treating the sequence as a distributed transaction.
-- **Input/response contracts:** `getAuthorsByBookID` does not verify local book existence; price range does not validate ordering; DTO validation is asymmetric across services (Bookstore author has no size constraint, AuthorService requires 3–20 characters). `doOnSuccess` assumes a non-null DTO. Consider whether duplicate title should be 409 and exact price representation should use `BigDecimal`.
-- **Operational hygiene:** Bookstore startup drops/recreates books, while AuthorService preserves mappings. Seeds may therefore reference stale or reused IDs. Externalize base URL and credentials for deployments; use migrations, standard application logger rather than a Reactor Netty internal logger, and avoid printing full remote error bodies / debug SQL parameters indiscriminately. None of these functional/configuration changes was made.
-
-## 11. Official references
-
-- [Reactor reference and error handling](https://projectreactor.io/docs/core/release/reference/) / [Mono API](https://projectreactor.io/docs/core/release/api/reactor/core/publisher/Mono.html) / [Flux API](https://projectreactor.io/docs/core/release/api/reactor/core/publisher/Flux.html) / [RetryBackoffSpec](https://projectreactor.io/docs/core/release/api/reactor/util/retry/RetryBackoffSpec.html)
-- [Java Function](https://docs.oracle.com/en/java/javase/21/docs/api/java.base/java/util/function/Function.html)
-- [Spring WebFlux annotated controllers](https://docs.spring.io/spring-framework/reference/web/webflux/controller.html), [validation](https://docs.spring.io/spring-framework/reference/web/webflux/controller/ann-validation.html), [exception handlers](https://docs.spring.io/spring-framework/reference/web/webflux/controller/ann-exceptions.html)
-- [Spring WebClient retrieve](https://docs.spring.io/spring-framework/reference/web/webflux-webclient/client-retrieve.html), [client configuration](https://docs.spring.io/spring-framework/reference/web/webflux-webclient/client-builder.html), [ResponseSpec API](https://docs.spring.io/spring-framework/docs/current/javadoc-api/org/springframework/web/reactive/function/client/WebClient.ResponseSpec.html)
-- [Reactor Netty HTTP client](https://projectreactor.io/docs/netty/release/reference/http-client.html)
-- [Spring Data R2DBC persistence](https://docs.spring.io/spring-data/relational/reference/r2dbc/entity-persistence.html), [mapping](https://docs.spring.io/spring-data/relational/reference/r2dbc/mapping.html), [entity callbacks](https://docs.spring.io/spring-data/relational/reference/r2dbc/entity-callbacks.html), [auditing](https://docs.spring.io/spring-data/relational/reference/r2dbc/auditing.html)
-- [Spring reactive transaction annotations](https://docs.spring.io/spring-framework/reference/data-access/transaction/declarative/annotations.html), [rollback rules](https://docs.spring.io/spring-framework/reference/data-access/transaction/declarative/rolling-back.html), [programmatic transactions and cancellation](https://docs.spring.io/spring-framework/reference/data-access/transaction/programmatic.html)
-- [PostgreSQL constraints](https://www.postgresql.org/docs/current/ddl-constraints.html), [default values](https://www.postgresql.org/docs/current/ddl-default.html), [INSERT](https://www.postgresql.org/docs/current/sql-insert.html)
+[Reactor error handling](https://projectreactor.io/docs/core/release/reference/coreFeatures/error-handling.html) · [Mono API](https://projectreactor.io/docs/core/release/api/reactor/core/publisher/Mono.html) · [Flux API](https://projectreactor.io/docs/core/release/api/reactor/core/publisher/Flux.html) · [WebClient retrieve](https://docs.spring.io/spring-framework/reference/web/webflux-webclient/client-retrieve.html) · [Reactor Netty HTTP client](https://projectreactor.io/docs/netty/release/reference/http-client.html) · [RetryBackoffSpec](https://projectreactor.io/docs/core/release/api/reactor/util/retry/RetryBackoffSpec.html) · [Spring transaction rollback rules](https://docs.spring.io/spring-framework/reference/data-access/transaction/declarative/rolling-back.html) · [WebFlux validation](https://docs.spring.io/spring-framework/reference/web/webflux/controller/ann-validation.html)
