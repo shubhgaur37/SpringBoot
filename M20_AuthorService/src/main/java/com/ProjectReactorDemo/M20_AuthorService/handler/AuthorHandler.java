@@ -1,13 +1,24 @@
 package com.ProjectReactorDemo.M20_AuthorService.handler;
 
+import com.ProjectReactorDemo.M20_AuthorService.dto.AuthorBookDTO;
 import com.ProjectReactorDemo.M20_AuthorService.dto.AuthorDTO;
+import com.ProjectReactorDemo.M20_AuthorService.entity.Author;
+import com.ProjectReactorDemo.M20_AuthorService.entity.AuthorBook;
+import com.ProjectReactorDemo.M20_AuthorService.entity.AuthorBookId;
+import com.ProjectReactorDemo.M20_AuthorService.repository.AuthorBookRepository;
 import com.ProjectReactorDemo.M20_AuthorService.service.AuthorService;
+import com.ProjectReactorDemo.M20_AuthorService.validator.RequestValidator;
+import jakarta.validation.ConstraintViolation;
+import jakarta.validation.ValidationException;
+import jakarta.validation.Validator;
 import lombok.AccessLevel;
 import lombok.RequiredArgsConstructor;
 import lombok.experimental.FieldDefaults;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.MediaType;
 import org.springframework.stereotype.Component;
+import org.springframework.transaction.annotation.Transactional;
+import org.springframework.web.bind.support.WebExchangeBindException;
 import org.springframework.web.reactive.function.server.ServerRequest;
 import org.springframework.web.reactive.function.server.ServerResponse;
 import reactor.core.publisher.Flux;
@@ -21,6 +32,9 @@ import java.time.Duration;
 public class AuthorHandler {
 
     AuthorService authorService;
+    // our own implementation of validator
+    RequestValidator validator;
+
 
     public Mono<ServerResponse> getAuthorById(ServerRequest request) {
 
@@ -283,15 +297,24 @@ public class AuthorHandler {
                 .body(authors, AuthorDTO.class);
     }
 
+    @Transactional
     public Mono<ServerResponse> createAuthor(ServerRequest request) {
         return request
                 .bodyToMono(AuthorDTO.class)
+                // validate() is invoked inside flatMap().
+                //
+                // If validate() throws a ValidationException,
+                // Reactor captures the exception and converts it
+                // into a reactive onError signal.
+                .flatMap(authorDTO -> validator.validate(authorDTO))
+                .flatMap(authorService::createAuthor)
                 .flatMap(authorDTO -> ServerResponse
                         .status(HttpStatus.CREATED)
                         .bodyValue(authorDTO));
 
     }
 
+    @Transactional
     public Mono<ServerResponse> deleteAuthor(ServerRequest request) {
 
         // fromSupplier() defers the extraction and conversion of
@@ -529,7 +552,6 @@ public class AuthorHandler {
                 });
     }
 
-
     /*
      * ==========================================================
      * KEY LEARNINGS: FUNCTIONAL MODEL AND HANDLER REUSABILITY
@@ -740,4 +762,49 @@ public class AuthorHandler {
      *
      * ==========================================================
      */
+
+    /*
+     * body() VS bodyValue()
+     *
+     * 1. bodyValue() accepts an actual Java object.
+     *    It does not accept a reactive publisher.
+     *
+     * 2. body() accepts a reactive publisher whose values
+     *    are consumed later during HTTP response writing.
+     *
+     * 3. When a service publisher is supplied directly to body(),
+     *    errors emitted during its execution may occur outside
+     *    the router-level exception handling boundary.
+     *
+     * 4. Using flatMap() to compose the service publisher
+     *    ensures that the service operation succeeds before
+     *    constructing the ServerResponse.
+     *
+     * 5. If the service operation fails, the error propagates
+     *    through the handler pipeline and can be intercepted
+     *    by the router's onError() mechanism.
+     *
+     * 6. Both approaches are non-blocking.
+     *
+     *    Waiting for a publisher to emit a value using flatMap()
+     *    does not mean blocking the executing thread.
+     */
+    @Transactional
+    public Mono<ServerResponse> linkBookToAuthor(ServerRequest request) {
+
+        return Mono.fromSupplier(() -> Long.valueOf(request.pathVariable("authorId")))
+                .zipWith(Mono.fromSupplier(() -> Long.valueOf(request.pathVariable("bookId"))))
+
+                // Executes the service operation and propagates
+                // the persisted AuthorBookDTO downstream.
+                .flatMap(authorBookTuple -> authorService.linkBookToAuthor(
+                        authorBookTuple.getT1(),
+                        authorBookTuple.getT2()))
+
+                // Constructs the HTTP response only after the
+                // database operation completes successfully.
+                .flatMap(authorBookDTO -> ServerResponse.ok()
+                        .bodyValue(authorBookDTO));
+    }
+
 }

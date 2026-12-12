@@ -1,8 +1,11 @@
-package com.ProjectReactorDemo.M20_AuthorService.entity.router;
+package com.ProjectReactorDemo.M20_AuthorService.router;
 
+import com.ProjectReactorDemo.M20_AuthorService.error.ApiError;
 import com.ProjectReactorDemo.M20_AuthorService.handler.AuthorHandler;
+import jakarta.validation.ValidationException;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
+import org.springframework.http.HttpStatus;
 import org.springframework.http.MediaType;
 import org.springframework.web.reactive.function.server.RouterFunction;
 import org.springframework.web.reactive.function.server.RouterFunctions;
@@ -15,17 +18,33 @@ public class AuthorRouter {
     @Bean
     RouterFunction<ServerResponse> authorRoutes(AuthorHandler authorHandler) {
 
-        return RouterFunctions.route()
+        RouterFunction<ServerResponse> routes = RouterFunctions.route()
 
                 // Groups all author-related endpoints under
                 // the common parent path "/authors".
                 .path("/authors", (builder) -> {
-
-                    builder.GET("/", authorHandler::getAllAuthors);
+                    builder.GET("", authorHandler::getAllAuthors);
 
                     builder.GET("/{id}", authorHandler::getAuthorById);
 
                     builder.POST("", authorHandler::createAuthor);
+
+                    // Handles ValidationException emitted by the reactive pipeline.
+                    //
+                    // The exception may have been explicitly returned using Mono.error()
+                    // or thrown inside a reactive operator such as map() or flatMap().
+                    //
+                    // In both cases, the router receives a reactive onError signal.
+                    builder.onError(ValidationException.class, (error, request) -> {
+
+                        ApiError apiError = new ApiError(
+                                error.getMessage(), HttpStatus.BAD_REQUEST);
+
+                        // Recovers from the reactive error by returning HTTP 400.
+                        // Since the exception is handled successfully, it does not
+                        // propagate to the global WebExceptionHandler.
+                        return ServerResponse.badRequest().bodyValue(apiError);
+                    });
 
                     builder.DELETE("/{id}", authorHandler::deleteAuthor)
 
@@ -80,7 +99,8 @@ public class AuthorRouter {
                                         // not propagate to the global exception
                                         // handler if this recovery succeeds.
                                         return ServerResponse.badRequest()
-                                                .bodyValue("Only Integer Id's are allowed");
+//                                                .bodyValue("Only Integer Id's are allowed");
+                                                .bodyValue(new ApiError("Only Integer Id's are allowed", HttpStatus.BAD_REQUEST));
                                     });
 // Registers the endpoint for retrieving authors as a normal JSON response.
 //
@@ -199,11 +219,24 @@ public class AuthorRouter {
                      *
                      * ==========================================================
                      */
+
+                    // Creates a new association between an existing author and a book.
+                    //
+                    // The authorId and bookId are extracted from the URL and used
+                    // to construct the composite primary key.
+                    //
+                    // If the association already exists, the service rejects
+                    // the request instead of creating a duplicate mapping.
+                    builder.POST("/{authorId}/books/{bookId}",
+                            authorHandler::linkBookToAuthor);
                 })
+
+
 
                 // Constructs the RouterFunction containing the
                 // registered routes and their associated filters.
                 .build();
+        return routes;
     }
 
 

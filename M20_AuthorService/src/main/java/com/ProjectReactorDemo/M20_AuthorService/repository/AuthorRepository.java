@@ -1,6 +1,8 @@
 package com.ProjectReactorDemo.M20_AuthorService.repository;
 
 import com.ProjectReactorDemo.M20_AuthorService.entity.Author;
+import jakarta.validation.constraints.NotBlank;
+import jakarta.validation.constraints.Size;
 import org.springframework.data.r2dbc.repository.Query;
 import org.springframework.data.repository.reactive.ReactiveCrudRepository;
 import reactor.core.publisher.Flux;
@@ -91,4 +93,6 @@ public interface AuthorRepository extends ReactiveCrudRepository<Author, Long> {
             WHERE author_books.book_id = $1
             """)
     Flux<Author> findAuthorsByBookId(Long bookId);
+
+    Mono<Author> findByAuthorName(String authorName);
 }

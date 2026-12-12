@@ -1,5 +1,8 @@
 package com.ProjectReactorDemo.M20_AuthorService.entity;
 
+import lombok.AllArgsConstructor;
+import lombok.Data;
+import lombok.NoArgsConstructor;
 import org.springframework.data.annotation.Id;
 import org.springframework.data.relational.core.mapping.Embedded;
 import org.springframework.data.relational.core.mapping.Table;
@@ -14,6 +17,9 @@ import org.springframework.data.relational.core.mapping.Table;
 // many-to-many relationships using @ManyToMany and @JoinTable.
 // Therefore, we explicitly represent and manage the junction table.
 @Table("author_books")
+@Data
+@AllArgsConstructor
+@NoArgsConstructor
 public class AuthorBook {
 
     // Identifies AuthorBookId as the composite primary key.
