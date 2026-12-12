@@ -7,117 +7,20 @@ spring:
     username: shubhgaur
     password:
     pool:
-      # Enables R2DBC connection pooling.
-      # Instead of creating a new physical database connection for every query,
-      # connections are acquired from the pool and returned after use.
       enabled: true
-
-      # Initial number of connections allocated when the pool is initialized.
       initial-size: 5
-
-      # Maximum number of connections that the pool can maintain,
-      # including both idle and occupied connections.
       max-size: 20
-
-      # Connections that remain unused for 30 minutes
-      # become eligible for removal from the pool.
       max-idle-time: 30m
-
-      # Maximum time allowed for a connection acquisition attempt.
-      # If a connection cannot be acquired, an error signal is propagated.
-      # This is not a database query execution timeout.
       max-acquire-time: 5s
-
-      # Executes a lightweight SQL query to validate a connection
-      # before handing it out to the application.
       validation-query: SELECT 1
-
-      # KEY LEARNINGS:
-      #
-      # 1. Benefits of connection pooling (both JDBC and R2DBC):
-      #    - Reuses existing database connections.
-      #    - Avoids repeated connection establishment and authentication.
-      #    - Reduces connection establishment latency.
-      #    - Controls database resource consumption.
-      #
-      # 2. Reactive vs Non-Reactive connection pooling:
-      #
-      #    Assume we receive 100 concurrent requests and the
-      #    connection pool contains a maximum of 20 connections.
-      #
-      #    JDBC + Platform Threads:
-      #    20 requests -> Acquire connections and execute queries.
-      #    80 requests -> Wait for connections to become available.
-      #
-      #    Platform threads remain occupied while waiting for
-      #    connections and during blocking database I/O operations.
-      #
-      #    R2DBC:
-      #    20 requests -> Acquire connections and execute queries.
-      #    80 requests -> Pending connection acquisitions.
-      #
-      #    No dedicated thread remains blocked while waiting for
-      #    a connection or during non-blocking database I/O.
-      #
-      #    When a connection becomes available, the corresponding
-      #    reactive pipeline can continue execution.
-      #
-      # 3. JDBC + Virtual Threads:
-      #
-      #    Virtual threads can unmount from their carrier threads
-      #    during supported blocking operations, including waiting
-      #    for connections and database I/O.
-      #
-      #    Therefore, virtual threads reduce the thread scalability
-      #    disadvantage of traditional JDBC applications.
-      #
-      # 4. Impact on Performance:
-      #
-      #    Assume each database operation holds a connection for 500ms.
-      #
-      #    Total requests         : 100
-      #    Maximum connections    : 20
-      #    Approximate batches    : 100 / 20 = 5
-      #    Approximate total time : 5 * 500ms = 2500ms
-      #    Theoretical throughput : 40 queries/second
-      #
-      #    Both JDBC and R2DBC have the same theoretical throughput
-      #    in this example because the connection pool is the bottleneck.
-      #
-      #    Reactive programming does not make database queries faster.
-      #    It improves thread utilization while waiting.
-      #
-      #    These calculations assume sufficient application resources,
-      #    constant query duration and no acquisition timeouts.
-      #
-      # 5. Connection Pooling vs Thread Pooling:
-      #
-      #    Connection pooling optimizes database connection utilization.
-      #    Thread pooling manages reusable execution threads.
-      #    Reactive programming optimizes thread utilization by
-      #    avoiding dedicated threads for waiting operations.
-      #
-      #    These concepts solve different problems.
-      #
-      #    Even if a reactive application can handle 10,000 concurrent
-      #    HTTP requests, only 20 database connections can be acquired
-      #    simultaneously with the current configuration.
-
-  # Optional: Initialize schema/data on startup (if not using Flyway/Liquibase)
   sql:
       init:
-        mode: always # Options: always, embedded, never
+        mode: always
         schema-locations: classpath:schema.sql
         data-locations: classpath:data.sql
 
-
 logging:
-  level: # we do not have hibernate show-sql here
-    # Logs SQL queries executed by Spring R2DBC.
+  level:
     org.springframework.r2dbc.core.DefaultDatabaseClient: DEBUG
-
-    # Logs SQL queries executed by the PostgreSQL R2DBC driver.
     io.r2dbc.postgresql.QUERY: DEBUG
-
-    # Logs the parameter values passed to SQL queries.
     io.r2dbc.postgresql.PARAM: DEBUG

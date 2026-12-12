@@ -28,7 +28,7 @@ public class BookDTO {
     LocalDateTime createdAt;
     LocalDateTime updatedAt;
 
-    public static BookDTO fromBook(Book book){
+    public static BookDTO fromBook(Book book) {
         return BookDTO.builder()
                 .id(book.getId())
                 .title(book.getTitle())

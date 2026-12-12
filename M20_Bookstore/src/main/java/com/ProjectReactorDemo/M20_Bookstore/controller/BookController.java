@@ -35,13 +35,7 @@ public class BookController {
                 .collectList().map(ResponseEntity::ok);
     }
 
-    // IMP:
-    // @GetMapping(params = {"min", "max"})
-    // Tells Spring which controller method to invoke.
-
-    // @RequestParam Long min
-    // Tells Spring how to populate the method argument.
-    @GetMapping(params = {"min" , "max"})
+    @GetMapping(params = {"min", "max"})
     Mono<ResponseEntity<List<BookDTO>>> getAllBooksBetweenPrice(@RequestParam(value = "min") Long min, @RequestParam(value = "max") Long max) {
         return bookService.getAllBooksBetweenPriceRange(min, max).collectList().map(ResponseEntity::ok);
     }
@@ -61,7 +55,7 @@ public class BookController {
     }
 
     @GetMapping("/{bookId}/authors")
-    public Mono<ResponseEntity<List<AuthorDTO>>> findAuthorsByBookId(@PathVariable("bookId") Long bookId){
+    public Mono<ResponseEntity<List<AuthorDTO>>> findAuthorsByBookId(@PathVariable("bookId") Long bookId) {
         return bookService.getAuthorsByBookID(bookId)
                 .collectList()
                 .map(ResponseEntity::ok);
