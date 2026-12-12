@@ -9,21 +9,14 @@ spring:
 
   sql:
     init:
-      mode: always # Options: always, embedded, never
+      mode: always
       schema-locations: classpath:schema.sql
       data-locations: classpath:data.sql
 
-
 logging:
-  level: # we do not have hibernate show-sql here
-    # Logs SQL queries executed by Spring R2DBC.
+  level:
     org.springframework.r2dbc.core.DefaultDatabaseClient: DEBUG
-
-    # Logs SQL queries executed by the PostgreSQL R2DBC driver.
     io.r2dbc.postgresql.QUERY: DEBUG
-
-    # Logs the parameter values passed to SQL queries.
     io.r2dbc.postgresql.PARAM: DEBUG
-
 
 server.port: 9090

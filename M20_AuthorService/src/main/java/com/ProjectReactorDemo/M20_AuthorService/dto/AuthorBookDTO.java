@@ -1,6 +1,5 @@
 package com.ProjectReactorDemo.M20_AuthorService.dto;
 
-
 import com.ProjectReactorDemo.M20_AuthorService.entity.AuthorBook;
 import jakarta.validation.constraints.NotNull;
 
@@ -15,4 +14,3 @@ public record AuthorBookDTO(
         return new AuthorBookDTO(authorBook.getAuthorBookId().getAuthorId(), authorBook.getAuthorBookId().getBookId());
     }
 }
-

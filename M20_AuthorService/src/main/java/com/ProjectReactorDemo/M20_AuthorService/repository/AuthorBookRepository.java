@@ -10,20 +10,12 @@ import reactor.core.publisher.Mono;
 public interface AuthorBookRepository
         extends ReactiveCrudRepository<AuthorBook, AuthorBookId> {
 
-    // @Modifying instructs Spring Data R2DBC to execute
-    // this query as a database modification operation
-    // rather than a query that retrieves and maps rows.
-    //
-    // Mono<Void> discards the affected row count and
-    // propagates only successful completion or failure.
-    //
-    // ON CONFLICT DO NOTHING ensures that an existing
-    // author-book mapping is treated as a successful operation.
+    // Explicit insert avoids ID-based update detection and handles duplicate links atomically.
     @Modifying
     @Query("""
-        INSERT INTO author_books (author_id, book_id)
-        VALUES (:authorId, :bookId)
-        ON CONFLICT (author_id, book_id) DO NOTHING
-        """)
+            INSERT INTO author_books (author_id, book_id)
+            VALUES (:authorId, :bookId)
+            ON CONFLICT (author_id, book_id) DO NOTHING
+            """)
     Mono<Void> linkBookToAuthor(Long authorId, Long bookId);
 }
