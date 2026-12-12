@@ -1,5 +1,6 @@
 package com.ProjectReactorDemo.M20_Bookstore.controller;
 
+import com.ProjectReactorDemo.M20_Bookstore.dto.AuthorDTO;
 import com.ProjectReactorDemo.M20_Bookstore.dto.BookDTO;
 import com.ProjectReactorDemo.M20_Bookstore.service.BookService;
 import jakarta.validation.Valid;
@@ -57,5 +58,12 @@ public class BookController {
                         status(HttpStatus.CREATED)
                         .body(bookDTO))
                 );
+    }
+
+    @GetMapping("/{bookId}/authors")
+    public Mono<ResponseEntity<List<AuthorDTO>>> findAuthorsByBookId(@PathVariable("bookId") Long bookId){
+        return bookService.getAuthorsByBookID(bookId)
+                .collectList()
+                .map(ResponseEntity::ok);
     }
 }

@@ -5,9 +5,12 @@ import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.ExceptionHandler;
 import org.springframework.web.bind.annotation.RestControllerAdvice;
 import org.springframework.web.bind.support.WebExchangeBindException;
+import org.springframework.web.reactive.function.client.WebClientRequestException;
 import reactor.core.publisher.Mono;
 
 import java.util.List;
+
+import static reactor.netty.http.HttpConnectionLiveness.log;
 
 // Registers global exception handlers for REST controllers.
 //
@@ -123,6 +126,112 @@ public class GlobalExceptionHandler {
         // Spring WebFlux manages the subscription and serialization.
         return Mono.just(ResponseEntity.badRequest().body(apiError));
     }
+
+    // Handles request-level failures that occur during HTTP
+// communication with a remote microservice.
+//
+// Examples include connection refusal, connection timeout
+// and network connectivity failures.
+//
+// Unlike WebClientResponseException, an HTTP error response
+// may not be available from the remote server.
+    @ExceptionHandler(WebClientRequestException.class)
+    public Mono<ResponseEntity<ApiError>> handleWebClientRequestException(
+            WebClientRequestException ex) {
+
+        // Logs the request failure along with its underlying cause.
+        log.error("AuthorService communication failed", ex);
+
+        ApiError apiError = new ApiError(
+                "Unable to communicate with AuthorService",
+                HttpStatus.SERVICE_UNAVAILABLE);
+
+        return Mono.just(ResponseEntity
+                .status(HttpStatus.SERVICE_UNAVAILABLE)
+                .body(apiError));
+    }
+
+    /*
+     * ==========================================================
+     * KEY LEARNINGS: WEBCLIENT GLOBAL EXCEPTION HANDLING
+     * ==========================================================
+     *
+     * 1. WebClientResponseException:
+     *
+     *    Represents an HTTP error response received from
+     *    a remote server.
+     *
+     *    Contains the HTTP status, response headers and
+     *    response body.
+     *
+     *
+     * 2. WebClientRequestException:
+     *
+     *    Represents a failure during HTTP request execution,
+     *    such as connection refusal or network failure.
+     *
+     *    Contains request information and the underlying cause.
+     *
+     *
+     * 3. onStatus() and defaultStatusHandler():
+     *
+     *    These methods handle HTTP response status codes.
+     *
+     *    They cannot handle connection failures where no
+     *    HTTP response is received.
+     *
+     *
+     * 4. GlobalExceptionHandler:
+     *
+     *    Handles exceptions propagated through the reactive
+     *    pipeline returned by the controller.
+     *
+     *    Converts exceptions into standardized HTTP responses.
+     *
+     *
+     * 5. SEPARATION OF RESPONSIBILITIES:
+     *
+     *    onStatus():
+     *        Request-specific exception generation.
+     *
+     *    defaultStatusHandler():
+     *        Centralized HTTP status-based exception generation.
+     *
+     *    doOnError():
+     *        Logging and other side effects.
+     *
+     *    onErrorResume():
+     *        Recovery using an alternative publisher.
+     *
+     *    retryWhen():
+     *        Conditional retry of failed operations.
+     *
+     *    @ExceptionHandler:
+     *        Final exception-to-HTTP-response conversion.
+     *
+     *
+     * 6. ERROR PROPAGATION:
+     *
+     *    If an exception is not recovered from within the
+     *    reactive pipeline, it propagates to Spring WebFlux.
+     *
+     *    Spring then invokes the matching @ExceptionHandler,
+     *    provided the response has not already been committed.
+     *
+     *
+     * 7. TRANSACTION MANAGEMENT:
+     *
+     *    A WebClient exception propagating through a transactional
+     *    service method can trigger local database rollback.
+     *
+     *    GlobalExceptionHandler subsequently converts the
+     *    propagated exception into an HTTP error response.
+     *
+     *    Returning a normal ResponseEntity from the exception
+     *    handler does not undo the rollback.
+     *
+     * ==========================================================
+     */
 }
 
 

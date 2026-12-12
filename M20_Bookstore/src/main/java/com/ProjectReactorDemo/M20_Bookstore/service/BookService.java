@@ -1,6 +1,7 @@
 package com.ProjectReactorDemo.M20_Bookstore.service;
 
 
+import com.ProjectReactorDemo.M20_Bookstore.dto.AuthorDTO;
 import com.ProjectReactorDemo.M20_Bookstore.dto.BookDTO;
 import com.ProjectReactorDemo.M20_Bookstore.entity.Book;
 import com.ProjectReactorDemo.M20_Bookstore.repository.BookRepository;
@@ -10,6 +11,7 @@ import lombok.RequiredArgsConstructor;
 import lombok.experimental.FieldDefaults;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Transactional;
 import reactor.core.publisher.Flux;
 import reactor.core.publisher.Mono;
 
@@ -19,6 +21,7 @@ import reactor.core.publisher.Mono;
 @Slf4j
 public class BookService {
     BookRepository bookRepository;
+    AuthorService authorService;
 
     public Flux<BookDTO> getAllBooks(String author) {
         return (author == null || author.isBlank() ? bookRepository.findAll(): bookRepository.findAllByAuthor(author))
@@ -57,48 +60,84 @@ public class BookService {
                 .map(BookDTO::fromBook);
     }
 
+    @Transactional
     public Mono<BookDTO> createBook(BookDTO bookRequest) {
 
         return bookRepository
                 .existsByTitle(bookRequest.getTitle())
 
-                // flatMap() is used when the operation returns another Publisher.
-                // Common use cases include reactive database operations,
-                // external API calls and asynchronous operations.
+                // Checks whether a book with the same title already exists.
                 //
-                // It internally subscribes to the inner publisher and
-                // forwards its emitted value downstream.
-                //
-                // If we use map() here, the resulting publisher would be
-                // Mono<Mono<Book>> instead of Mono<Book>.
-                //
-                // The inner Mono would be treated as a normal Java object.
-                // Since it is not subscribed to, the INSERT query would
-                // not be executed, even though the SELECT query executes.
-                //
-                // Similarly, returning Mono.error() inside map() would not
-                // propagate the inner publisher's error unless subscribed to.
-                //
-                // flatMap() handles inner subscriptions, error propagation
-                // and completion within a single reactive pipeline.
-                .flatMap((exists) -> {
+                // flatMap() is used because both Mono.error() and
+                // authorService.createAuthor() return reactive publishers.
+                .flatMap(exists -> {
 
                     if (exists)
                         return Mono.error(new IllegalArgumentException(
-                                "Book with title:" + bookRequest.getTitle() + " already exists!"));
+                                "Book with title:" + bookRequest.getTitle()
+                                        + " already exists!"));
 
-                    return bookRepository.save(Book.fromBookDTO(bookRequest));
+                    // Creates the author if absent or retrieves the
+                    // existing author if already present.
+                    //
+                    // Both cases return an AuthorDTO containing
+                    // the corresponding author ID.
+                    return authorService.createAuthor(
+                            new AuthorDTO(null,
+                                    bookRequest.getAuthor(),
+                                    "CREATED BY BOOK SERVICE"));
                 })
 
-                // map() is used for synchronous value transformations,
-                // such as DTO conversions, calculations and string manipulation.
+                // At this point, the author ID is available.
+                .flatMap(authorDTO -> {
+
+                    // Persists the book in the local database.
+                    return bookRepository.save(Book.fromBookDTO(bookRequest))
+
+                            // At this point, both the author ID and
+                            // the database-generated book ID are available.
+                            //
+                            // The inner lambda can access authorDTO from
+                            // the enclosing flatMap() lambda.
+                            .flatMap(book -> {
+
+                                // Establishes the relationship between
+                                // the author and the newly created book.
+                                //
+                                // linkBookToAuthor() returns Mono<Void>
+                                // because we only need confirmation that
+                                // the operation completed successfully.
+                                return authorService.linkBookToAuthor(
+                                                authorDTO.id(),
+                                                book.getId())
+
+                                        // Mono<Void> does not emit a value.
+                                        //
+                                        // thenReturn() waits for successful
+                                        // completion of the mapping operation
+                                        // before emitting the persisted Book.
+                                        //
+                                        // If the mapping operation fails,
+                                        // the error propagates downstream
+                                        // instead of emitting the Book.
+                                        .thenReturn(book);
+                            });
+                })
+
+                // Converts the persisted Book into BookDTO only after
+                // all three operations have completed successfully.
                 //
-                // Since fromBook() directly returns a BookDTO and not
-                // a Publisher, no additional subscription is required.
-                //
-                // Transforms Mono<Book> into Mono<BookDTO>.
+                // map() is sufficient because fromBook() returns
+                // a regular Java object rather than a Publisher.
                 .map(BookDTO::fromBook)
-                .doOnSuccess((bookDTO -> log.info("Created Book with id: {}", bookDTO.getId())));
+
+                // Logs successful completion of the business pipeline.
+                .doOnSuccess(bookDTO ->
+                        log.info("Created Book with id: {}", bookDTO.getId()));
+    }
+
+    public Flux<AuthorDTO> getAuthorsByBookID(Long bookId){
+        return authorService.getAuthorsFromBook(bookId);
     }
 
     public Flux<BookDTO> getAllBooksBetweenPriceRange(Long min, Long max) {

@@ -9,7 +9,7 @@ public record ApiError (
         String message,
         HttpStatus httpStatus
 ){
-    ApiError(String message, HttpStatus status){
+    public ApiError(String message, HttpStatus status){
         this(List.of(),message, status);
     }
 }
